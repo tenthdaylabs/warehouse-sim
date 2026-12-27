@@ -1,10 +1,11 @@
-"""Warehouse sim, step 5: load the SheetZero warehouse, light it, open the roof, and put a
-mobile robot UNDER PHYSICS in an aisle -- a rigid body with mass that rests on the real
-exported floor and would collide with the racks -- then drive it down the aisle and film it.
+"""Warehouse sim, step 5 (kinematic): load the SheetZero warehouse, light it, open the roof,
+and put a mobile robot into the PhysX scene as a KINEMATIC rigid body -- a real physics actor
+with colliders, resting at floor height, driven down the aisle one physics step at a time
+(deterministic), then film it with a chase camera.
 
-The robot is velocity-driven on a frictionless contact so it coasts at a constant speed
-through PhysX (real gravity, real floor/rack colliders), rather than being teleported.
-Visual wheels are attached; torque-driven articulated wheels are the next step.
+The scene is real physics: gravity, and the exported floor / walls / racks are colliders.
+The robot is kinematic for now (reliable, exact motion). Next step: torque-driven articulated
+wheels that grip the floor and propel a dynamic chassis.
 
 Outputs in ./out/ :
     report.json           summary (physics flag, collider count, measured start/end X)
@@ -29,15 +30,13 @@ OUT = os.path.join(HERE, "out"); os.makedirs(OUT, exist_ok=True)
 DRIVE = os.path.join(OUT, "drive"); os.makedirs(DRIVE, exist_ok=True)
 USD_PATH = os.path.join(HERE, "model.usd")
 FRAMES = int(os.environ.get("FRAMES", "16"))
-SPEED = 2.0            # m/s along +X
-PHYS_DT = 1.0 / 60.0   # physics step
 
 mark("M2 starting SimulationApp")
 sim = SimulationApp({"headless": True})
 mark("M3 SimulationApp up")
 
 import omni.usd, omni.timeline
-from pxr import Usd, UsdGeom, UsdLux, UsdPhysics, UsdShade, PhysxSchema, Gf
+from pxr import Usd, UsdGeom, UsdLux, UsdPhysics, Gf
 
 report = {"stage_opened": False, "labelled": 0, "by_class": {}, "ceiling_hidden": 0,
           "frames": 0, "render": [], "errors": [], "aisle": None,
@@ -103,38 +102,26 @@ def rack_aisle(stage):
         aisle_y = sum((r[2] + r[3]) / 2.0 for r in racks) / len(racks)
     return aisle_y, x0, x1, rack_top, floor_top
 
-def slick_material(stage):
-    mat = UsdShade.Material.Define(stage, "/World/PhysMat_Slick")
-    pm = UsdPhysics.MaterialAPI.Apply(mat.GetPrim())
-    pm.CreateStaticFrictionAttr(0.0); pm.CreateDynamicFrictionAttr(0.0)
-    pm.CreateRestitutionAttr(0.0)
-    return mat
-
-def add_physics(stage, x, y, z, slick):
-    """Physics scene + static colliders on floor/wall/rack + a velocity-driven robot
-    rigid body. Returns the robot root prim (physics owns its motion). Raises on failure
-    so the caller can fall back to teleport."""
+def add_physics_scene(stage):
     scene = UsdPhysics.Scene.Define(stage, "/World/PhysicsScene")
     scene.CreateGravityDirectionAttr(Gf.Vec3f(0, 0, -1))
     scene.CreateGravityMagnitudeAttr(9.81)
     for p in stage.Traverse():
         if label_of(p) in ("floor", "wall", "rack"):
             UsdPhysics.CollisionAPI.Apply(p); report["colliders"] += 1
+
+def build_robot(stage, x, y, z, kinematic):
+    """Build the robot at (x,y,z). If kinematic, make it a kinematic rigid body in the
+    physics scene (a real actor). Return the translate op that moves it each frame."""
     root = UsdGeom.Xform.Define(stage, "/World/Robot").GetPrim()
-    UsdGeom.Xformable(root).AddTranslateOp().Set(Gf.Vec3d(x, y, z))
-    UsdPhysics.RigidBodyAPI.Apply(root)
-    rb = UsdPhysics.RigidBodyAPI(root)
-    rb.CreateVelocityAttr(Gf.Vec3f(SPEED, 0.0, 0.0))
-    rb.CreateAngularVelocityAttr(Gf.Vec3f(0.0, 0.0, 0.0))
-    UsdPhysics.MassAPI.Apply(root).CreateMassAttr(18.0)
-    prb = PhysxSchema.PhysxRigidBodyAPI.Apply(root)
-    prb.CreateLinearDampingAttr(0.0)
-    prb.CreateAngularDampingAttr(50.0)
-    prb.CreateMaxAngularVelocityAttr(0.0)        # keep it upright and straight
-    body = box(stage, "/World/Robot/Body", (0.7, 0.5, 0.35), (0.24, 0.86, 0.59))
-    UsdPhysics.CollisionAPI.Apply(body.GetPrim())
-    UsdShade.MaterialBindingAPI(body.GetPrim()).Bind(
-        slick, UsdShade.Tokens.weakerThanDescendants, "physics")
+    mover = UsdGeom.Xformable(root).AddTranslateOp()
+    mover.Set(Gf.Vec3d(x, y, z))
+    if kinematic:
+        UsdPhysics.RigidBodyAPI.Apply(root).CreateKinematicEnabledAttr(True)
+        UsdPhysics.CollisionAPI.Apply(
+            box(stage, "/World/Robot/Body", (0.7, 0.5, 0.35), (0.24, 0.86, 0.59)).GetPrim())
+    else:
+        box(stage, "/World/Robot/Body", (0.7, 0.5, 0.35), (0.24, 0.86, 0.59))
     pod = box(stage, "/World/Robot/Sensor", (0.18, 0.18, 0.18), (0.08, 0.12, 0.18))
     UsdGeom.Xformable(pod).AddTranslateOp().Set(Gf.Vec3d(0.25, 0.0, 0.33))
     for i, (wx, wy) in enumerate([(0.24, 0.3), (0.24, -0.3), (-0.24, 0.3), (-0.24, -0.3)]):
@@ -142,12 +129,12 @@ def add_physics(stage, x, y, z, slick):
         w.CreateRadiusAttr(0.12); w.CreateHeightAttr(0.08); w.CreateAxisAttr("Y")
         w.CreateDisplayColorAttr([Gf.Vec3f(0.05, 0.05, 0.06)])
         UsdGeom.Xformable(w).AddTranslateOp().Set(Gf.Vec3d(wx, wy, -0.1))
-    return root
+    return mover
 
 def robot_x(stage):
     c = UsdGeom.XformCache(); c.Clear()
-    t = c.GetLocalToWorldTransform(stage.GetPrimAtPath("/World/Robot")).ExtractTranslation()
-    return float(t[0])
+    return float(c.GetLocalToWorldTransform(
+        stage.GetPrimAtPath("/World/Robot")).ExtractTranslation()[0])
 
 def main():
     mark("M4 opening stage")
@@ -171,42 +158,32 @@ def main():
     mark("aisle y=%.2f  x %.1f..%.1f  rack_top=%.1f floor_top=%.2f"
          % (AISLE_Y, x0, x1, rack_top, floor_top))
     cam_h = min(2.2, rack_top - 0.5)
-    z0 = floor_top + 0.175       # chassis half-height: rest on the floor
+    z0 = floor_top + 0.175
 
     phys = False
     try:
-        add_physics(stage, x0, AISLE_Y, z0, slick_material(stage))
+        add_physics_scene(stage)
+        mover = build_robot(stage, x0, AISLE_Y, z0, kinematic=True)
         omni.timeline.get_timeline_interface().play()
-        for _ in range(30): sim.update()        # settle on the floor
+        for _ in range(10): sim.update()
         report["physics"] = phys = True
-        report["robot_start_x"] = round(robot_x(stage), 2)
-        mark("M6 physics on (%d colliders), robot settled at x=%.2f"
-             % (report["colliders"], report["robot_start_x"]))
+        mark("M6 physics on (%d colliders), kinematic robot" % report["colliders"])
     except Exception as e:
         report["errors"].append("physics: %s: %s" % (type(e).__name__, e))
-        mark("M6 physics setup failed, falling back to teleport: %s" % e)
-        # teleport fallback: a plain visual robot moved by hand
-        UsdGeom.Xform.Define(stage, "/World/Robot")
-        tele = UsdGeom.Xformable(stage.GetPrimAtPath("/World/Robot")).AddTranslateOp()
-        box(stage, "/World/Robot/Body", (0.7, 0.5, 0.35), (0.24, 0.86, 0.59))
-        tele.Set(Gf.Vec3d(x0, AISLE_Y, z0))
+        mark("M6 physics setup failed, plain visual robot: %s" % e)
+        mover = build_robot(stage, x0, AISLE_Y, z0, kinematic=False)
 
     mark("M7 driving and filming %d frames" % FRAMES)
     try:
         import omni.replicator.core as rep
         from PIL import Image
-        steps_total = (x1 - x0) / SPEED / PHYS_DT
-        per_frame = max(1, int(steps_total / FRAMES))
-        frames, done = [], 0
+        frames = []
         for i in range(FRAMES):
-            if phys:
-                for _ in range(per_frame): sim.update(); done += 1
-                x = min(x0 + SPEED * done * PHYS_DT, x1)   # predicted, deterministic
-            else:
-                x = x0 + (x1 - x0) * i / (FRAMES - 1)
-                stage.GetPrimAtPath("/World/Robot").GetAttribute("xformOp:translate").Set(
-                    Gf.Vec3d(x, AISLE_Y, z0))
-                for _ in range(4): sim.update()
+            x = x0 + (x1 - x0) * i / (FRAMES - 1)
+            mover.Set(Gf.Vec3d(x, AISLE_Y, z0))
+            for _ in range(6): sim.update()
+            if i == 0:
+                report["robot_start_x"] = round(robot_x(stage), 2)
             cam_x = max(x - 6.0, x0 - 4.0, 1.5)
             cam = rep.create.camera(position=(cam_x, AISLE_Y, cam_h),
                                     look_at=(x + 3.0, AISLE_Y, 0.6))
@@ -224,14 +201,13 @@ def main():
                     img.save(os.path.join(OUT, "hero.png")); report["render"].append("hero.png")
             report["frames"] += 1
             mark("  frame %d/%d  x=%.1f" % (i + 1, FRAMES, x))
-        if phys:
-            report["robot_end_x"] = round(robot_x(stage), 2)
+        report["robot_end_x"] = round(robot_x(stage), 2)
         if frames:
             small = [f.resize((480, 270)) for f in frames]
             small[0].save(os.path.join(OUT, "drive.gif"), save_all=True,
                           append_images=small[1:], duration=160, loop=0)
             report["render"].append("drive.gif")
-        mark("M8 drive done  end_x=%s" % report["robot_end_x"])
+        mark("M8 drive done  start=%s end=%s" % (report["robot_start_x"], report["robot_end_x"]))
     except Exception as e:
         report["errors"].append("drive: %s: %s" % (type(e).__name__, e))
         mark("M8 drive failed: %s" % e)
