@@ -1,12 +1,14 @@
-"""Warehouse sim, step 2: load the SheetZero USD, light it, drop the ceiling slab so the
-interior is visible, and render a camera view from inside an aisle.
+"""Warehouse sim, step 3: load the SheetZero warehouse, light it, open the roof, drop a
+mobile robot in an aisle and drive it from one end to the other, filming it as it goes.
 
-The raw export has geometry and labels but no lights and a closed roof, so an interior
-camera sees black. Here we add a dome + distant light and hide the top slab (the ceiling),
-which is how robot-nav warehouse scenes are normally set up.
+Outputs in ./out/ :
+    report.json           summary
+    hero.png              the robot mid-aisle (one clean still)
+    drive/f###.png        every frame of the drive (external follow camera)
+    drive.gif             those frames as a short clip
 
-    RENDER is on by default now. Set RENDER=0 to skip the render (inspect only).
     ~/miniconda3/envs/isaac/bin/python run.py
+Set FRAMES to change the number of drive frames (default 12).
 """
 import json, os, time
 
@@ -19,7 +21,9 @@ from isaacsim import SimulationApp
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "out"); os.makedirs(OUT, exist_ok=True)
+DRIVE = os.path.join(OUT, "drive"); os.makedirs(DRIVE, exist_ok=True)
 USD_PATH = os.path.join(HERE, "model.usd")
+FRAMES = int(os.environ.get("FRAMES", "12"))
 
 mark("M2 starting SimulationApp")
 sim = SimulationApp({"headless": True})
@@ -28,8 +32,8 @@ mark("M3 SimulationApp up")
 import omni.usd
 from pxr import Usd, UsdGeom, UsdLux, Gf
 
-report = {"stage_opened": False, "prims": 0, "labelled": 0, "by_class": {}, "bounds": None,
-          "ceiling_hidden": 0, "lights": [], "render": None, "errors": []}
+report = {"stage_opened": False, "labelled": 0, "by_class": {}, "ceiling_hidden": 0,
+          "frames": 0, "render": [], "errors": []}
 
 def label_of(prim):
     for a in prim.GetAttributes():
@@ -40,85 +44,92 @@ def label_of(prim):
     return None
 
 def add_lights(stage):
-    # Soft fill from a dome, plus an angled sun for shadows and shape.
-    dome = UsdLux.DomeLight.Define(stage, "/World/Lights/Dome")
-    dome.CreateIntensityAttr(700.0)
+    UsdLux.DomeLight.Define(stage, "/World/Lights/Dome").CreateIntensityAttr(700.0)
     sun = UsdLux.DistantLight.Define(stage, "/World/Lights/Sun")
-    sun.CreateIntensityAttr(2500.0)
-    sun.CreateAngleAttr(1.0)
+    sun.CreateIntensityAttr(2500.0); sun.CreateAngleAttr(1.0)
     UsdGeom.Xformable(sun.GetPrim()).AddRotateXYZOp().Set(Gf.Vec3f(-50.0, 10.0, 0.0))
-    report["lights"] = ["Dome", "Sun"]
 
 def hide_ceiling(stage):
-    # The top slab is the ceiling; hiding it opens the warehouse to the lights and to
-    # top-down views. The floor plinth is kept (that is what the robot drives on).
-    for prim in stage.Traverse():
-        if prim.GetName().startswith("slab"):
-            UsdGeom.Imageable(prim).MakeInvisible()
-            report["ceiling_hidden"] += 1
+    for p in stage.Traverse():
+        if p.GetName().startswith("slab"):
+            UsdGeom.Imageable(p).MakeInvisible(); report["ceiling_hidden"] += 1
+
+def box(stage, path, size, color):
+    c = UsdGeom.Cube.Define(stage, path)
+    c.CreateSizeAttr(1.0)
+    c.CreateDisplayColorAttr([Gf.Vec3f(*color)])
+    UsdGeom.Xformable(c).AddScaleOp().Set(Gf.Vec3f(*size))
+    return c
+
+def build_robot(stage):
+    """A simple mobile robot: a mint chassis with a dark sensor pod. Returned setter moves
+    it along the floor. Z sits the chassis on the plinth (floor top ~0.2 m)."""
+    UsdGeom.Xform.Define(stage, "/World/Robot")
+    t = UsdGeom.Xformable(stage.GetPrimAtPath("/World/Robot")).AddTranslateOp()
+    box(stage, "/World/Robot/Body", (0.7, 0.5, 0.35), (0.24, 0.86, 0.59))      # mint chassis
+    pod = box(stage, "/World/Robot/Sensor", (0.18, 0.18, 0.18), (0.08, 0.12, 0.18))
+    UsdGeom.Xformable(pod).AddTranslateOp().Set(Gf.Vec3d(0.25, 0.0, 0.33))      # sensor at front-top
+    stage.GetPrimAtPath("/World/Robot").SetCustomDataByKey("semantic", "robot")
+    def setpos(x, y, z=0.38):
+        t.Set(Gf.Vec3d(x, y, z))
+    return setpos
 
 def main():
     mark("M4 opening stage")
-    ctx = omni.usd.get_context()
-    ctx.open_stage(USD_PATH)
-    for _ in range(20):
-        sim.update()
+    ctx = omni.usd.get_context(); ctx.open_stage(USD_PATH)
+    for _ in range(20): sim.update()
     stage = ctx.get_stage()
     if stage is None:
         report["errors"].append("stage not opened"); return
     report["stage_opened"] = True
-
-    mark("M5 traversing")
-    lo = [1e9]*3; hi = [-1e9]*3
-    for prim in stage.Traverse():
-        report["prims"] += 1
-        c = label_of(prim)
+    for p in stage.Traverse():
+        c = label_of(p)
         if c:
             report["labelled"] += 1
             report["by_class"][c] = report["by_class"].get(c, 0) + 1
-        if prim.IsA(UsdGeom.Mesh):
-            try:
-                r = UsdGeom.Imageable(prim).ComputeWorldBound(Usd.TimeCode.Default(), "default").ComputeAlignedBox()
-                mn, mx = r.GetMin(), r.GetMax()
-                for i in range(3):
-                    lo[i] = min(lo[i], mn[i]); hi[i] = max(hi[i], mx[i])
-            except Exception:
-                pass
-    if lo[0] < 1e9:
-        report["bounds"] = {"min": [round(x, 2) for x in lo], "max": [round(x, 2) for x in hi]}
 
-    mark("M6 adding lights and opening the roof")
-    add_lights(stage)
-    hide_ceiling(stage)
-    for _ in range(10):
-        sim.update()
+    mark("M5 lights, open roof, robot")
+    add_lights(stage); hide_ceiling(stage)
+    setpos = build_robot(stage)
+    for _ in range(10): sim.update()
 
-    if os.environ.get("RENDER", "1") == "1":
-        mark("M7 rendering")
-        try:
-            import omni.replicator.core as rep
-            from PIL import Image
-            shots = {
-                "aisle_view": dict(position=(2.0, 4.8, 1.2), look_at=(38.0, 4.8, 1.2)),
-                "top_view":   dict(position=(20.0, 12.0, 38.0), look_at=(20.0, 12.0, 0.0)),
-            }
-            for name, cam_kw in shots.items():
-                cam = rep.create.camera(**cam_kw)
-                rp = rep.create.render_product(cam, (1280, 720))
-                ann = rep.AnnotatorRegistry.get_annotator("rgb"); ann.attach(rp)
-                for _ in range(20):
-                    sim.update()
-                rep.orchestrator.step(rt_subframes=24)
-                for _ in range(3):
-                    sim.update()
-                d = ann.get_data()
-                if d is not None and len(d):
-                    Image.fromarray(d[..., :3]).save(os.path.join(OUT, name + ".png"))
-            report["render"] = sorted(n + ".png" for n in shots)
-            mark("M8 render done")
-        except Exception as e:
-            report["errors"].append("render: %s: %s" % (type(e).__name__, e))
-            mark("M8 render failed: %s" % e)
+    mark("M6 driving and filming %d frames" % FRAMES)
+    try:
+        import omni.replicator.core as rep
+        from PIL import Image
+        AISLE_Y = 4.8
+        x0, x1 = 4.0, 36.0
+        frames = []
+        for i in range(FRAMES):
+            x = x0 + (x1 - x0) * i / (FRAMES - 1)
+            setpos(x, AISLE_Y)
+            for _ in range(6): sim.update()
+            # follow camera: behind and above the robot, looking ahead down the aisle
+            cam = rep.create.camera(position=(x - 5.0, AISLE_Y - 3.5, 2.6),
+                                    look_at=(x + 3.0, AISLE_Y, 0.6))
+            rp = rep.create.render_product(cam, (960, 540))
+            ann = rep.AnnotatorRegistry.get_annotator("rgb"); ann.attach(rp)
+            for _ in range(12): sim.update()
+            rep.orchestrator.step(rt_subframes=16)
+            for _ in range(2): sim.update()
+            d = ann.get_data()
+            if d is not None and len(d):
+                fp = os.path.join(DRIVE, "f%03d.png" % i)
+                img = Image.fromarray(d[..., :3]); img.save(fp)
+                frames.append(img.copy())
+                if i == FRAMES // 2:
+                    img.save(os.path.join(OUT, "hero.png")); report["render"].append("hero.png")
+            report["frames"] += 1
+            mark("  frame %d/%d at x=%.1f" % (i + 1, FRAMES, x))
+        if frames:
+            small = [f.resize((480, 270)) for f in frames]
+            small[0].save(os.path.join(OUT, "drive.gif"), save_all=True,
+                          append_images=small[1:], duration=180, loop=0)
+            report["render"].append("drive.gif")
+        mark("M7 drive done")
+    except Exception as e:
+        report["errors"].append("drive: %s: %s" % (type(e).__name__, e))
+        mark("M7 drive failed: %s" % e)
 
 try:
     main()
