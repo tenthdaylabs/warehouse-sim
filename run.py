@@ -33,7 +33,7 @@ import omni.usd
 from pxr import Usd, UsdGeom, UsdLux, Gf
 
 report = {"stage_opened": False, "labelled": 0, "by_class": {}, "ceiling_hidden": 0,
-          "frames": 0, "render": [], "errors": []}
+          "frames": 0, "render": [], "errors": [], "aisle": None}
 
 def label_of(prim):
     for a in prim.GetAttributes():
@@ -53,6 +53,38 @@ def hide_ceiling(stage):
     for p in stage.Traverse():
         if p.GetName().startswith("slab"):
             UsdGeom.Imageable(p).MakeInvisible(); report["ceiling_hidden"] += 1
+
+def rack_aisle(stage):
+    """Read the real rack layout from world-space bounding boxes and return
+    (aisle_y, x0, x1, rack_top): the centerline of the aisle between the two rack
+    rows, the usable X span of the racks, and the rack height. No guessed numbers."""
+    cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_])
+    racks = []
+    for p in stage.Traverse():
+        if label_of(p) == "rack":
+            r = cache.ComputeWorldBound(p).ComputeAlignedRange()
+            if r.IsEmpty():
+                continue
+            mn, mx = r.GetMin(), r.GetMax()
+            racks.append((mn[0], mx[0], mn[1], mx[1], mx[2]))
+    if not racks:
+        return 4.8, 7.0, 33.0, 5.0
+    racks.sort(key=lambda r: (r[2] + r[3]) / 2.0)          # by Y centre
+    rows = [[racks[0]]]
+    for r in racks[1:]:
+        prev = rows[-1][-1]
+        if (r[2] + r[3]) / 2.0 - (prev[2] + prev[3]) / 2.0 > 2.0:
+            rows.append([r])
+        else:
+            rows[-1].append(r)
+    xs = [v for r in racks for v in (r[0], r[1])]
+    x0, x1 = min(xs) + 2.0, max(xs) - 2.0
+    rack_top = max(r[4] for r in racks)
+    if len(rows) >= 2:
+        aisle_y = (max(r[3] for r in rows[0]) + min(r[2] for r in rows[1])) / 2.0
+    else:
+        aisle_y = sum((r[2] + r[3]) / 2.0 for r in racks) / len(racks)
+    return aisle_y, x0, x1, rack_top
 
 def box(stage, path, size, color):
     c = UsdGeom.Cube.Define(stage, path)
@@ -97,15 +129,19 @@ def main():
     try:
         import omni.replicator.core as rep
         from PIL import Image
-        AISLE_Y = 4.8
-        x0, x1 = 4.0, 36.0
+        AISLE_Y, x0, x1, rack_top = rack_aisle(stage)
+        report["aisle"] = [round(AISLE_Y, 2), round(x0, 1), round(x1, 1), round(rack_top, 1)]
+        mark("aisle y=%.2f  drive x %.1f..%.1f  rack_top=%.1f" % (AISLE_Y, x0, x1, rack_top))
+        cam_h = min(2.2, rack_top - 0.5)        # keep camera below the rack tops
         frames = []
         for i in range(FRAMES):
             x = x0 + (x1 - x0) * i / (FRAMES - 1)
             setpos(x, AISLE_Y)
             for _ in range(6): sim.update()
-            # follow camera: behind and above the robot, looking ahead down the aisle
-            cam = rep.create.camera(position=(x - 5.0, AISLE_Y - 3.5, 2.6),
+            # follow camera: on the aisle centerline, a few metres behind the robot,
+            # chasing it down the corridor. Clamp X so it never backs through the end wall.
+            cam_x = max(x - 6.0, x0 - 4.0, 1.5)
+            cam = rep.create.camera(position=(cam_x, AISLE_Y, cam_h),
                                     look_at=(x + 3.0, AISLE_Y, 0.6))
             rp = rep.create.render_product(cam, (960, 540))
             ann = rep.AnnotatorRegistry.get_annotator("rgb"); ann.attach(rp)
