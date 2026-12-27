@@ -135,36 +135,42 @@ def build_kinematic(stage, x, y, z):
         UsdGeom.Xformable(w).AddTranslateOp().Set(Gf.Vec3d(wx, wy, -0.1))
     return "/World/Robot", mover
 
+def rigid_body(stage, path, world_pos, mass):
+    """A rigid body on a clean (scale-free) Xform at world_pos. Geometry goes under it as a
+    child, so the body frame carries no scale and joint anchors stay exact."""
+    xf = UsdGeom.Xform.Define(stage, path).GetPrim()
+    UsdGeom.Xformable(xf).AddTranslateOp().Set(Gf.Vec3d(*world_pos))
+    UsdPhysics.RigidBodyAPI.Apply(xf)
+    UsdPhysics.MassAPI.Apply(xf).CreateMassAttr(mass)
+    return xf
+
 def build_dynamic(stage, cx, cy, floor_top):
     """Torque-driven differential drive. Chassis is a dynamic body; 4 cylinder wheels on
     revolute joints with a velocity drive spin and, gripping a high-friction floor, push the
-    chassis forward. Returns (chassis_path, None) -- physics owns the motion."""
+    chassis forward. Each rigid body is a scale-free Xform with child geometry so the joints
+    don't pop. Returns (chassis_path, None) -- physics owns the motion."""
     grip = friction_mat(stage, "/World/PhysMat_Grip", 1.3, 1.1)
     for p in stage.Traverse():
         if label_of(p) == "floor":
             bind_mat(p, grip)
+    UsdGeom.Xform.Define(stage, "/World/Robot")
     cz = floor_top + 0.30
-    root = UsdGeom.Xform.Define(stage, "/World/Robot").GetPrim()
-    UsdGeom.Xformable(root).AddTranslateOp().Set(Gf.Vec3d(cx, cy, cz))
-    chassis = box(stage, "/World/Robot/Chassis", (0.7, 0.5, 0.35), (0.24, 0.86, 0.59))
-    cpath = chassis.GetPrim().GetPath()
-    UsdPhysics.RigidBodyAPI.Apply(chassis.GetPrim())
-    UsdPhysics.CollisionAPI.Apply(chassis.GetPrim())
-    UsdPhysics.MassAPI.Apply(chassis.GetPrim()).CreateMassAttr(15.0)
+    chassis = rigid_body(stage, "/World/Robot/Chassis", (cx, cy, cz), 15.0)
+    geo = box(stage, "/World/Robot/Chassis/geo", (0.7, 0.5, 0.35), (0.24, 0.86, 0.59))
+    UsdPhysics.CollisionAPI.Apply(geo.GetPrim())
     visual_extras(stage, "/World/Robot/Chassis")
     wz = (floor_top + WHEEL_R) - cz           # wheel centre in chassis frame
-    for i, (wx, wy) in enumerate([(0.25, 0.32), (0.25, -0.32), (-0.25, 0.32), (-0.25, -0.32)]):
-        wp = "/World/Robot/Wheel%d" % i
-        w = UsdGeom.Cylinder.Define(stage, wp)
-        w.CreateRadiusAttr(WHEEL_R); w.CreateHeightAttr(0.1); w.CreateAxisAttr("Y")
-        w.CreateDisplayColorAttr([Gf.Vec3f(0.05, 0.05, 0.06)])
-        UsdGeom.Xformable(w).AddTranslateOp().Set(Gf.Vec3d(wx, wy, wz))
-        UsdPhysics.RigidBodyAPI.Apply(w.GetPrim())
-        UsdPhysics.CollisionAPI.Apply(w.GetPrim())
-        UsdPhysics.MassAPI.Apply(w.GetPrim()).CreateMassAttr(0.8)
-        bind_mat(w.GetPrim(), grip)
+    for i, (wx, wy) in enumerate([(0.25, 0.34), (0.25, -0.34), (-0.25, 0.34), (-0.25, -0.34)]):
+        wpath = "/World/Robot/Wheel%d" % i
+        wheel = rigid_body(stage, wpath, (cx + wx, cy + wy, floor_top + WHEEL_R), 0.8)
+        wg = UsdGeom.Cylinder.Define(stage, wpath + "/geo")
+        wg.CreateRadiusAttr(WHEEL_R); wg.CreateHeightAttr(0.1); wg.CreateAxisAttr("Y")
+        wg.CreateDisplayColorAttr([Gf.Vec3f(0.05, 0.05, 0.06)])
+        UsdPhysics.CollisionAPI.Apply(wg.GetPrim())
+        bind_mat(wg.GetPrim(), grip)
         j = UsdPhysics.RevoluteJoint.Define(stage, "/World/Robot/WheelJoint%d" % i)
-        j.CreateBody0Rel().SetTargets([cpath]); j.CreateBody1Rel().SetTargets([w.GetPrim().GetPath()])
+        j.CreateBody0Rel().SetTargets([chassis.GetPath()])
+        j.CreateBody1Rel().SetTargets([wheel.GetPath()])
         j.CreateAxisAttr("Y")
         j.CreateLocalPos0Attr(Gf.Vec3f(wx, wy, wz)); j.CreateLocalPos1Attr(Gf.Vec3f(0, 0, 0))
         drive = UsdPhysics.DriveAPI.Apply(j.GetPrim(), "angular")
