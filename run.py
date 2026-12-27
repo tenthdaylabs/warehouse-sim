@@ -1,22 +1,17 @@
-"""Warehouse sim, step 5 (kinematic): load the SheetZero warehouse, light it, open the roof,
-and put a mobile robot into the PhysX scene as a KINEMATIC rigid body -- a real physics actor
-with colliders, resting at floor height, driven down the aisle one physics step at a time
-(deterministic), then film it with a chase camera.
+"""Warehouse sim: load the SheetZero warehouse, light it, open the roof, put a mobile robot
+in an aisle and film it driving down the corridor with a chase camera.
 
-The scene is real physics: gravity, and the exported floor / walls / racks are colliders.
-The robot is kinematic for now (reliable, exact motion). Next step: torque-driven articulated
-wheels that grip the floor and propel a dynamic chassis.
+Robot modes (env ROBOT):
+  kin  (default) : kinematic rigid body, moved exactly each step. Reliable.
+  dyn            : torque-driven differential drive -- 4 wheels on revolute joints with a
+                   velocity drive, gripping a high-friction floor, propelling a dynamic
+                   chassis. Real vehicle dynamics.
 
-Outputs in ./out/ :
-    report.json           summary (physics flag, collider count, measured start/end X)
-    hero.png              the robot mid-aisle (one clean still)
-    drive/f###.png        every frame of the drive (external follow camera)
-    drive.gif             those frames as a short clip
+Outputs in ./out/ : report.json, hero.png, drive/f###.png, drive.gif
 
-    ~/miniconda3/envs/isaac/bin/python run.py
-Set FRAMES to change the number of drive frames (default 16).
+    ROBOT=dyn ~/miniconda3/envs/isaac/bin/python run.py
 """
-import json, os, time
+import json, os, time, math
 
 def mark(m):
     print("[%6.1fs] %s" % (time.time() - T0, m), flush=True)
@@ -30,16 +25,20 @@ OUT = os.path.join(HERE, "out"); os.makedirs(OUT, exist_ok=True)
 DRIVE = os.path.join(OUT, "drive"); os.makedirs(DRIVE, exist_ok=True)
 USD_PATH = os.path.join(HERE, "model.usd")
 FRAMES = int(os.environ.get("FRAMES", "16"))
+ROBOT = os.environ.get("ROBOT", "kin")
+SPEED = 2.0                               # target m/s
+WHEEL_R = 0.12
+SPIN_DEG = math.degrees(SPEED / WHEEL_R)  # wheel target spin, deg/s
 
 mark("M2 starting SimulationApp")
 sim = SimulationApp({"headless": True})
 mark("M3 SimulationApp up")
 
 import omni.usd, omni.timeline
-from pxr import Usd, UsdGeom, UsdLux, UsdPhysics, Gf
+from pxr import Usd, UsdGeom, UsdLux, UsdPhysics, UsdShade, Gf
 
 report = {"stage_opened": False, "labelled": 0, "by_class": {}, "ceiling_hidden": 0,
-          "frames": 0, "render": [], "errors": [], "aisle": None,
+          "frames": 0, "render": [], "errors": [], "aisle": None, "mode": ROBOT,
           "physics": False, "colliders": 0, "robot_start_x": None, "robot_end_x": None}
 
 def label_of(prim):
@@ -69,7 +68,6 @@ def box(stage, path, size, color):
     return c
 
 def rack_aisle(stage):
-    """Real rack layout from world bboxes: (aisle_y, x0, x1, rack_top, floor_top)."""
     cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_])
     racks, floor_top = [], 0.0
     for p in stage.Traverse():
@@ -110,31 +108,77 @@ def add_physics_scene(stage):
         if label_of(p) in ("floor", "wall", "rack"):
             UsdPhysics.CollisionAPI.Apply(p); report["colliders"] += 1
 
-def build_robot(stage, x, y, z, kinematic):
-    """Build the robot at (x,y,z). If kinematic, make it a kinematic rigid body in the
-    physics scene (a real actor). Return the translate op that moves it each frame."""
-    root = UsdGeom.Xform.Define(stage, "/World/Robot").GetPrim()
-    mover = UsdGeom.Xformable(root).AddTranslateOp()
-    mover.Set(Gf.Vec3d(x, y, z))
-    if kinematic:
-        UsdPhysics.RigidBodyAPI.Apply(root).CreateKinematicEnabledAttr(True)
-        UsdPhysics.CollisionAPI.Apply(
-            box(stage, "/World/Robot/Body", (0.7, 0.5, 0.35), (0.24, 0.86, 0.59)).GetPrim())
-    else:
-        box(stage, "/World/Robot/Body", (0.7, 0.5, 0.35), (0.24, 0.86, 0.59))
-    pod = box(stage, "/World/Robot/Sensor", (0.18, 0.18, 0.18), (0.08, 0.12, 0.18))
+def friction_mat(stage, path, s, d):
+    mat = UsdShade.Material.Define(stage, path)
+    pm = UsdPhysics.MaterialAPI.Apply(mat.GetPrim())
+    pm.CreateStaticFrictionAttr(s); pm.CreateDynamicFrictionAttr(d); pm.CreateRestitutionAttr(0.0)
+    return mat
+
+def bind_mat(prim, mat):
+    UsdShade.MaterialBindingAPI(prim).Bind(mat, UsdShade.Tokens.weakerThanDescendants, "physics")
+
+def visual_extras(stage, parent):
+    pod = box(stage, parent + "/Sensor", (0.18, 0.18, 0.18), (0.08, 0.12, 0.18))
     UsdGeom.Xformable(pod).AddTranslateOp().Set(Gf.Vec3d(0.25, 0.0, 0.33))
+
+def build_kinematic(stage, x, y, z):
+    root = UsdGeom.Xform.Define(stage, "/World/Robot").GetPrim()
+    mover = UsdGeom.Xformable(root).AddTranslateOp(); mover.Set(Gf.Vec3d(x, y, z))
+    UsdPhysics.RigidBodyAPI.Apply(root).CreateKinematicEnabledAttr(True)
+    UsdPhysics.CollisionAPI.Apply(
+        box(stage, "/World/Robot/Body", (0.7, 0.5, 0.35), (0.24, 0.86, 0.59)).GetPrim())
+    visual_extras(stage, "/World/Robot/Body")
     for i, (wx, wy) in enumerate([(0.24, 0.3), (0.24, -0.3), (-0.24, 0.3), (-0.24, -0.3)]):
         w = UsdGeom.Cylinder.Define(stage, "/World/Robot/Wheel%d" % i)
         w.CreateRadiusAttr(0.12); w.CreateHeightAttr(0.08); w.CreateAxisAttr("Y")
         w.CreateDisplayColorAttr([Gf.Vec3f(0.05, 0.05, 0.06)])
         UsdGeom.Xformable(w).AddTranslateOp().Set(Gf.Vec3d(wx, wy, -0.1))
-    return mover
+    return "/World/Robot", mover
 
-def robot_x(stage):
+def build_dynamic(stage, cx, cy, floor_top):
+    """Torque-driven differential drive. Chassis is a dynamic body; 4 cylinder wheels on
+    revolute joints with a velocity drive spin and, gripping a high-friction floor, push the
+    chassis forward. Returns (chassis_path, None) -- physics owns the motion."""
+    grip = friction_mat(stage, "/World/PhysMat_Grip", 1.3, 1.1)
+    for p in stage.Traverse():
+        if label_of(p) == "floor":
+            bind_mat(p, grip)
+    cz = floor_top + 0.30
+    root = UsdGeom.Xform.Define(stage, "/World/Robot").GetPrim()
+    UsdGeom.Xformable(root).AddTranslateOp().Set(Gf.Vec3d(cx, cy, cz))
+    chassis = box(stage, "/World/Robot/Chassis", (0.7, 0.5, 0.35), (0.24, 0.86, 0.59))
+    cpath = chassis.GetPrim().GetPath()
+    UsdPhysics.RigidBodyAPI.Apply(chassis.GetPrim())
+    UsdPhysics.CollisionAPI.Apply(chassis.GetPrim())
+    UsdPhysics.MassAPI.Apply(chassis.GetPrim()).CreateMassAttr(15.0)
+    visual_extras(stage, "/World/Robot/Chassis")
+    wz = (floor_top + WHEEL_R) - cz           # wheel centre in chassis frame
+    for i, (wx, wy) in enumerate([(0.25, 0.32), (0.25, -0.32), (-0.25, 0.32), (-0.25, -0.32)]):
+        wp = "/World/Robot/Wheel%d" % i
+        w = UsdGeom.Cylinder.Define(stage, wp)
+        w.CreateRadiusAttr(WHEEL_R); w.CreateHeightAttr(0.1); w.CreateAxisAttr("Y")
+        w.CreateDisplayColorAttr([Gf.Vec3f(0.05, 0.05, 0.06)])
+        UsdGeom.Xformable(w).AddTranslateOp().Set(Gf.Vec3d(wx, wy, wz))
+        UsdPhysics.RigidBodyAPI.Apply(w.GetPrim())
+        UsdPhysics.CollisionAPI.Apply(w.GetPrim())
+        UsdPhysics.MassAPI.Apply(w.GetPrim()).CreateMassAttr(0.8)
+        bind_mat(w.GetPrim(), grip)
+        j = UsdPhysics.RevoluteJoint.Define(stage, "/World/Robot/WheelJoint%d" % i)
+        j.CreateBody0Rel().SetTargets([cpath]); j.CreateBody1Rel().SetTargets([w.GetPrim().GetPath()])
+        j.CreateAxisAttr("Y")
+        j.CreateLocalPos0Attr(Gf.Vec3f(wx, wy, wz)); j.CreateLocalPos1Attr(Gf.Vec3f(0, 0, 0))
+        drive = UsdPhysics.DriveAPI.Apply(j.GetPrim(), "angular")
+        drive.CreateTypeAttr("force")
+        drive.CreateTargetVelocityAttr(SPIN_DEG)
+        drive.CreateDampingAttr(1500.0)
+        drive.CreateStiffnessAttr(0.0)
+        drive.CreateMaxForceAttr(2000.0)
+    return "/World/Robot/Chassis", None
+
+def world_x_y(stage, path):
     c = UsdGeom.XformCache(); c.Clear()
-    return float(c.GetLocalToWorldTransform(
-        stage.GetPrimAtPath("/World/Robot")).ExtractTranslation()[0])
+    t = c.GetLocalToWorldTransform(stage.GetPrimAtPath(path)).ExtractTranslation()
+    return float(t[0]), float(t[1])
 
 def main():
     mark("M4 opening stage")
@@ -152,41 +196,50 @@ def main():
 
     mark("M5 lights, open roof")
     add_lights(stage); hide_ceiling(stage)
-
     AISLE_Y, x0, x1, rack_top, floor_top = rack_aisle(stage)
     report["aisle"] = [round(AISLE_Y, 2), round(x0, 1), round(x1, 1), round(rack_top, 1)]
-    mark("aisle y=%.2f  x %.1f..%.1f  rack_top=%.1f floor_top=%.2f"
-         % (AISLE_Y, x0, x1, rack_top, floor_top))
+    mark("aisle y=%.2f x %.1f..%.1f rack_top=%.1f floor_top=%.2f mode=%s"
+         % (AISLE_Y, x0, x1, rack_top, floor_top, ROBOT))
     cam_h = min(2.2, rack_top - 0.5)
-    z0 = floor_top + 0.175
+    z_kin = floor_top + 0.175
 
-    phys = False
+    dyn = ROBOT == "dyn"
     try:
         add_physics_scene(stage)
-        mover = build_robot(stage, x0, AISLE_Y, z0, kinematic=True)
+        if dyn:
+            cpath, mover = build_dynamic(stage, x0, AISLE_Y, floor_top)
+        else:
+            cpath, mover = build_kinematic(stage, x0, AISLE_Y, z_kin)
         omni.timeline.get_timeline_interface().play()
-        for _ in range(10): sim.update()
-        report["physics"] = phys = True
-        mark("M6 physics on (%d colliders), kinematic robot" % report["colliders"])
+        for _ in range(20 if dyn else 10): sim.update()
+        report["physics"] = True
+        report["robot_start_x"] = round(world_x_y(stage, cpath)[0], 2)
+        mark("M6 physics on (%d colliders) mode=%s start_x=%.2f spin=%.0fdeg/s"
+             % (report["colliders"], ROBOT, report["robot_start_x"], SPIN_DEG))
     except Exception as e:
         report["errors"].append("physics: %s: %s" % (type(e).__name__, e))
-        mark("M6 physics setup failed, plain visual robot: %s" % e)
-        mover = build_robot(stage, x0, AISLE_Y, z0, kinematic=False)
+        mark("M6 physics failed -> kinematic visual: %s" % e)
+        cpath, mover, dyn = build_kinematic(stage, x0, AISLE_Y, z_kin)[0], None, False
 
     mark("M7 driving and filming %d frames" % FRAMES)
     try:
         import omni.replicator.core as rep
         from PIL import Image
+        steps_total = (x1 - x0) / SPEED / (1.0 / 60.0)
+        per_frame = max(1, int(steps_total / FRAMES))
         frames = []
         for i in range(FRAMES):
-            x = x0 + (x1 - x0) * i / (FRAMES - 1)
-            mover.Set(Gf.Vec3d(x, AISLE_Y, z0))
-            for _ in range(6): sim.update()
-            if i == 0:
-                report["robot_start_x"] = round(robot_x(stage), 2)
+            if dyn:
+                for _ in range(per_frame): sim.update()
+                x, y = world_x_y(stage, cpath)
+            else:
+                x = x0 + (x1 - x0) * i / (FRAMES - 1); y = AISLE_Y
+                mover.Set(Gf.Vec3d(x, AISLE_Y, z_kin))
+                for _ in range(6): sim.update()
+            if i == 0 and dyn:
+                report["robot_start_x"] = round(x, 2)
             cam_x = max(x - 6.0, x0 - 4.0, 1.5)
-            cam = rep.create.camera(position=(cam_x, AISLE_Y, cam_h),
-                                    look_at=(x + 3.0, AISLE_Y, 0.6))
+            cam = rep.create.camera(position=(cam_x, y, cam_h), look_at=(x + 3.0, y, 0.6))
             rp = rep.create.render_product(cam, (960, 540))
             ann = rep.AnnotatorRegistry.get_annotator("rgb"); ann.attach(rp)
             for _ in range(8): sim.update()
@@ -195,19 +248,18 @@ def main():
             d = ann.get_data()
             if d is not None and len(d):
                 img = Image.fromarray(d[..., :3])
-                img.save(os.path.join(DRIVE, "f%03d.png" % i))
-                frames.append(img.copy())
+                img.save(os.path.join(DRIVE, "f%03d.png" % i)); frames.append(img.copy())
                 if i == FRAMES // 2:
                     img.save(os.path.join(OUT, "hero.png")); report["render"].append("hero.png")
             report["frames"] += 1
-            mark("  frame %d/%d  x=%.1f" % (i + 1, FRAMES, x))
-        report["robot_end_x"] = round(robot_x(stage), 2)
+            mark("  frame %d/%d x=%.2f y=%.2f" % (i + 1, FRAMES, x, y))
+        report["robot_end_x"] = round(world_x_y(stage, cpath)[0], 2)
         if frames:
             small = [f.resize((480, 270)) for f in frames]
             small[0].save(os.path.join(OUT, "drive.gif"), save_all=True,
                           append_images=small[1:], duration=160, loop=0)
             report["render"].append("drive.gif")
-        mark("M8 drive done  start=%s end=%s" % (report["robot_start_x"], report["robot_end_x"]))
+        mark("M8 done start=%s end=%s" % (report["robot_start_x"], report["robot_end_x"]))
     except Exception as e:
         report["errors"].append("drive: %s: %s" % (type(e).__name__, e))
         mark("M8 drive failed: %s" % e)
