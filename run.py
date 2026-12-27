@@ -26,7 +26,7 @@ DRIVE = os.path.join(OUT, "drive"); os.makedirs(DRIVE, exist_ok=True)
 USD_PATH = os.path.join(HERE, "model.usd")
 FRAMES = int(os.environ.get("FRAMES", "16"))
 ROBOT = os.environ.get("ROBOT", "kin")
-SPEED = 2.0                               # target m/s
+SPEED = 1.5                               # target m/s
 WHEEL_R = 0.12
 SPIN_DEG = math.degrees(SPEED / WHEEL_R)  # wheel target spin, deg/s
 
@@ -176,9 +176,9 @@ def build_dynamic(stage, cx, cy, floor_top):
         drive = UsdPhysics.DriveAPI.Apply(j.GetPrim(), "angular")
         drive.CreateTypeAttr("force")
         drive.CreateTargetVelocityAttr(SPIN_DEG)
-        drive.CreateDampingAttr(1500.0)
+        drive.CreateDampingAttr(300.0)
         drive.CreateStiffnessAttr(0.0)
-        drive.CreateMaxForceAttr(2000.0)
+        drive.CreateMaxForceAttr(60.0)
     return "/World/Robot/Chassis", None
 
 def world_x_y(stage, path):
@@ -222,6 +222,14 @@ def main():
         report["robot_start_x"] = round(world_x_y(stage, cpath)[0], 2)
         mark("M6 physics on (%d colliders) mode=%s start_x=%.2f spin=%.0fdeg/s"
              % (report["colliders"], ROBOT, report["robot_start_x"], SPIN_DEG))
+        if dyn:
+            xs = []
+            for k in range(300):          # pure-physics pre-roll, no rendering
+                sim.update()
+                if k % 60 == 0:
+                    xs.append(round(world_x_y(stage, cpath)[0], 2))
+            report["preroll_x"] = xs      # x each ~second: rising => wheels propel it
+            mark("M6b preroll x trajectory: %s" % xs)
     except Exception as e:
         report["errors"].append("physics: %s: %s" % (type(e).__name__, e))
         mark("M6 physics failed -> kinematic visual: %s" % e)
