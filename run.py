@@ -179,12 +179,20 @@ def build_dynamic(stage, cx, cy, floor_top):
         drive.CreateDampingAttr(300.0)
         drive.CreateStiffnessAttr(0.0)
         drive.CreateMaxForceAttr(60.0)
-    return "/World/Robot/Chassis", None
+    bodies = ["/World/Robot/Chassis"] + ["/World/Robot/Wheel%d" % i for i in range(4)]
+    return "/World/Robot/Chassis", bodies
 
 def world_x_y(stage, path):
     c = UsdGeom.XformCache(); c.Clear()
     t = c.GetLocalToWorldTransform(stage.GetPrimAtPath(path)).ExtractTranslation()
     return float(t[0]), float(t[1])
+
+def world_mtx(stage, path):
+    c = UsdGeom.XformCache(); c.Clear()
+    return Gf.Matrix4d(c.GetLocalToWorldTransform(stage.GetPrimAtPath(path)))
+
+def set_world(prim, m):
+    xf = UsdGeom.Xformable(prim); xf.ClearXformOpOrder(); xf.AddTransformOp().Set(m)
 
 def main():
     mark("M4 opening stage")
@@ -210,10 +218,11 @@ def main():
     z_kin = floor_top + 0.175
 
     dyn = ROBOT == "dyn"
+    poses = None                     # for dyn: per-frame {body_path: world matrix}
     try:
         add_physics_scene(stage)
         if dyn:
-            cpath, mover = build_dynamic(stage, x0, AISLE_Y, floor_top)
+            cpath, bodies = build_dynamic(stage, x0, AISLE_Y, floor_top)
         else:
             cpath, mover = build_kinematic(stage, x0, AISLE_Y, z_kin)
         omni.timeline.get_timeline_interface().play()
@@ -223,35 +232,46 @@ def main():
         mark("M6 physics on (%d colliders) mode=%s start_x=%.2f spin=%.0fdeg/s"
              % (report["colliders"], ROBOT, report["robot_start_x"], SPIN_DEG))
         if dyn:
-            xs = []
-            for k in range(300):          # pure-physics pre-roll, no rendering
+            # Phase 1: run the whole drive on pure physics (no rendering -- this is where
+            # the wheels actually propel the chassis) and record every body's pose at each
+            # film checkpoint. Then freeze the robot (kinematic) so the render pass can
+            # replay those poses without physics stalling under the render load.
+            steps = int((x1 - x0) / SPEED / (1.0 / 60.0)) + 90
+            every = max(1, steps // FRAMES)
+            poses, traj = [], []
+            for k in range(steps):
                 sim.update()
-                if k % 60 == 0:
-                    xs.append(round(world_x_y(stage, cpath)[0], 2))
-            report["preroll_x"] = xs      # x each ~second: rising => wheels propel it
-            mark("M6b preroll x trajectory: %s" % xs)
+                if len(poses) < FRAMES and k % every == 0:
+                    poses.append({p: world_mtx(stage, p) for p in bodies})
+                    traj.append(round(world_x_y(stage, cpath)[0], 2))
+            while len(poses) < FRAMES:
+                poses.append(poses[-1]); traj.append(traj[-1])
+            report["traj"] = traj
+            report["robot_start_x"], report["robot_end_x"] = traj[0], traj[-1]
+            mark("M6b drive trajectory x: %s" % traj)
+            for p in bodies:
+                UsdPhysics.RigidBodyAPI(stage.GetPrimAtPath(p)).CreateKinematicEnabledAttr(True)
+            for _ in range(3): sim.update()
     except Exception as e:
         report["errors"].append("physics: %s: %s" % (type(e).__name__, e))
         mark("M6 physics failed -> kinematic visual: %s" % e)
         cpath, mover, dyn = build_kinematic(stage, x0, AISLE_Y, z_kin)[0], None, False
 
-    mark("M7 driving and filming %d frames" % FRAMES)
+    mark("M7 filming %d frames" % FRAMES)
     try:
         import omni.replicator.core as rep
         from PIL import Image
-        steps_total = (x1 - x0) / SPEED / (1.0 / 60.0)
-        per_frame = max(1, int(steps_total / FRAMES))
         frames = []
         for i in range(FRAMES):
             if dyn:
-                for _ in range(per_frame): sim.update()
-                x, y = world_x_y(stage, cpath)
+                for p, m in poses[i].items():
+                    set_world(stage.GetPrimAtPath(p), m)
+                t = poses[i][cpath].ExtractTranslation(); x, y = float(t[0]), float(t[1])
+                for _ in range(4): sim.update()
             else:
                 x = x0 + (x1 - x0) * i / (FRAMES - 1); y = AISLE_Y
                 mover.Set(Gf.Vec3d(x, AISLE_Y, z_kin))
                 for _ in range(6): sim.update()
-            if i == 0 and dyn:
-                report["robot_start_x"] = round(x, 2)
             cam_x = max(x - 6.0, x0 - 4.0, 1.5)
             cam = rep.create.camera(position=(cam_x, y, cam_h), look_at=(x + 3.0, y, 0.6))
             rp = rep.create.render_product(cam, (960, 540))
