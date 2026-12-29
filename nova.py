@@ -42,7 +42,26 @@ sim = SimulationApp({"headless": True})
 mark("M3 SimulationApp up")
 
 import omni.usd, omni.timeline, omni.client
-from pxr import Usd, UsdGeom, UsdLux, UsdPhysics, UsdShade, Gf, Semantics
+from pxr import Usd, UsdGeom, UsdLux, UsdPhysics, UsdShade, Gf
+
+# Semantic labelling moved namespaces across Isaac versions. Resolve a single apply fn.
+def _semantics_fn():
+    for mod in ("isaacsim.core.utils.semantics", "omni.isaac.core.utils.semantics"):
+        try:
+            m = __import__(mod, fromlist=["add_update_semantics"])
+            fn = getattr(m, "add_update_semantics")
+            return lambda prim, lc: fn(prim, semantic_label=lc, type_label="class")
+        except Exception:
+            pass
+    try:
+        from pxr import Semantics
+        def _apply(prim, lc):
+            s = Semantics.SemanticsAPI.Apply(prim, "Semantics")
+            s.CreateSemanticTypeAttr().Set("class"); s.CreateSemanticDataAttr().Set(lc)
+        return _apply
+    except Exception:
+        return None
+APPLY_SEM = _semantics_fn()
 
 # Isaac asset root helper moved between namespaces across versions
 try:
@@ -92,12 +111,16 @@ def hide_ceiling(stage):
 
 def add_semantics(stage):
     n = 0
+    if APPLY_SEM is None:
+        report["errors"].append("no semantics API available")
+        return 0
     for p in stage.Traverse():
         lc = label_of(p)
         if lc:
-            s = Semantics.SemanticsAPI.Apply(p, "Semantics")
-            s.CreateSemanticTypeAttr().Set("class"); s.CreateSemanticDataAttr().Set(lc)
-            n += 1
+            try:
+                APPLY_SEM(p, lc); n += 1
+            except Exception as e:
+                report["errors"].append("sem %s: %s" % (p.GetName(), e))
     return n
 
 def rack_aisle(stage):
