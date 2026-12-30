@@ -191,6 +191,23 @@ def main():
         report["labeled"] = add_labels(stage)
         mark("labeled %d objects" % report["labeled"])
 
+    # optional crate dropped in the lane so the avoid manoeuvre is a real obstacle, not empty floor
+    if int(os.environ.get("OBST", "0")):
+        along = START + (END - START) * UAV
+        oy = float(os.environ.get("OY", str(LANE)))
+        osz = float(os.environ.get("OSZ", "0.75"))
+        opos = Gf.Vec3d(along, oy, osz / 2) if AXIS == "x" else Gf.Vec3d(oy, along, osz / 2)
+        cu = UsdGeom.Cube.Define(stage, "/World/Obstacle"); cu.CreateSizeAttr(1.0)
+        xf = UsdGeom.Xformable(cu); xf.AddTranslateOp().Set(opos); xf.AddScaleOp().Set(Gf.Vec3f(osz, osz, osz))
+        cu.CreateDisplayColorAttr([Gf.Vec3f(0.82, 0.54, 0.24)])
+        if APPLY_SEM:
+            try:
+                APPLY_SEM(stage.GetPrimAtPath("/World/Obstacle"), "box")
+            except Exception:
+                pass
+        report["obstacle"] = [round(along, 2), round(oy, 2)]
+        mark("obstacle at %.1f,%.1f" % (along, oy))
+
     UsdGeom.Xform.Define(stage, "/World/Robot")
     mover = UsdGeom.Xformable(stage.GetPrimAtPath("/World/Robot"))
     t_op = mover.AddTranslateOp(); t_op.Set(Gf.Vec3d(cx, cy, 0.0))
