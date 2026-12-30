@@ -132,11 +132,10 @@ def main():
         return img
 
     if MODE == "probe":
-        # angled bird's-eye views from two corners to reveal shelf rows + aisles in 3D
-        a = shoot("/World/P1", (14, 14, 12), (-6, -4, 1.0), focal=16.0)
-        if a: a.save(os.path.join(OUT, "probe_top.png")); report["render"].append("probe_top.png")
-        b = shoot("/World/P2", (-20, 14, 12), (-2, -4, 1.0), focal=16.0)
-        if b: b.save(os.path.join(OUT, "probe_ground.png")); report["render"].append("probe_ground.png")
+        px = float(os.environ.get("PX", "-14")); py = float(os.environ.get("PY", "0"))
+        for nm, dx, dy in [("px", 1, 0), ("nx", -1, 0), ("py", 0, 1), ("ny", 0, -1)]:
+            img = shoot("/World/P_" + nm, (px, py, 1.6), (px + dx * 14, py + dy * 14, 1.0), focal=16.0)
+            if img: img.save(os.path.join(OUT, "dir_%s.png" % nm)); report["render"].append("dir_%s.png" % nm)
         mark("probe done"); return
 
     # --- drive + chase film
