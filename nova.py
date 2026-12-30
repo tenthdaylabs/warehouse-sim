@@ -111,16 +111,16 @@ def quat_look(eye, target, up=(0, 0, 1)):
 def add_lights(stage, x0, x1, aisle_y, rack_top):
     """Bright, even warehouse lighting: strong sky dome + sun + a row of overhead bay lights
     hung low in the aisle (below the rack tops) so they light the floor and the robot directly."""
-    UsdLux.DomeLight.Define(stage, "/World/Lights/Dome").CreateIntensityAttr(3000.0)
+    UsdLux.DomeLight.Define(stage, "/World/Lights/Dome").CreateIntensityAttr(1800.0)
     sun = UsdLux.DistantLight.Define(stage, "/World/Lights/Sun")
-    sun.CreateIntensityAttr(5000.0); sun.CreateAngleAttr(2.0)
-    UsdGeom.Xformable(sun.GetPrim()).AddRotateXYZOp().Set(Gf.Vec3f(-55.0, 12.0, 0.0))
+    sun.CreateIntensityAttr(1500.0); sun.CreateAngleAttr(2.0)
+    UsdGeom.Xformable(sun.GetPrim()).AddRotateXYZOp().Set(Gf.Vec3f(-65.0, 0.0, 0.0))  # steep, down the aisle (no side-raking blowout)
     bays = 7
     zh = min(rack_top - 0.6, 4.0)        # hang inside the aisle, below the rack tops
     for i in range(bays):
         x = x0 + (x1 - x0) * (i + 0.5) / bays
         r = UsdLux.RectLight.Define(stage, "/World/Lights/Bay%d" % i)
-        r.CreateIntensityAttr(30000.0); r.CreateWidthAttr(3.0); r.CreateHeightAttr(3.0)
+        r.CreateIntensityAttr(6000.0); r.CreateWidthAttr(3.0); r.CreateHeightAttr(3.0)
         xf = UsdGeom.Xformable(r.GetPrim())
         xf.AddTranslateOp().Set(Gf.Vec3d(x, aisle_y, zh))
         xf.AddRotateXYZOp().Set(Gf.Vec3f(-90.0, 0.0, 0.0))   # face straight down
@@ -252,8 +252,8 @@ def main():
     # --- hero camera: FIXED, just inside the start of the aisle and above it, looking down it.
     #     The robot drives away from it and recedes -> motion + factory depth both read.
     #     eye x is clamped to stay inside the building (not buried in the end wall).
-    eye = (max(x0 - 3.0, 1.5), AISLE_Y, 2.4)
-    tgt = (x0 + 10.0, AISLE_Y, 0.6)
+    eye = (max(x0 - 3.0, 1.5), AISLE_Y, 1.5)
+    tgt = (x0 + 14.0, AISLE_Y, 0.7)
     hero = UsdGeom.Camera.Define(stage, "/World/HeroCam")
     hx = UsdGeom.Xformable(hero)
     hx.AddTranslateOp().Set(Gf.Vec3d(*eye)); hx.AddOrientOp().Set(quat_look(eye, tgt))
