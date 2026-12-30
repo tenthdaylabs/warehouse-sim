@@ -118,7 +118,9 @@ def main():
         cam = UsdGeom.Camera.Define(stage, path)
         if focal: cam.CreateFocalLengthAttr(focal)
         cx_ = UsdGeom.Xformable(cam)
-        cx_.AddTranslateOp().Set(Gf.Vec3d(*eye)); cx_.AddOrientOp().Set(quat_look(eye, tgt, up=(0, 1, 0) if abs(eye[2] - tgt[2]) > 5 else (0, 0, 1)))
+        hdist = ((eye[0] - tgt[0]) ** 2 + (eye[1] - tgt[1]) ** 2) ** 0.5
+        up = (0, 1, 0) if (eye[2] - tgt[2]) > 3 * max(hdist, 0.01) else (0, 0, 1)
+        cx_.AddTranslateOp().Set(Gf.Vec3d(*eye)); cx_.AddOrientOp().Set(quat_look(eye, tgt, up=up))
         rp = rep.create.render_product(path, res)
         ann = rep.AnnotatorRegistry.get_annotator("rgb"); ann.attach(rp)
         for _ in range(6): sim.update()
@@ -130,11 +132,11 @@ def main():
         return img
 
     if MODE == "probe":
-        top = float(os.environ.get("TOP", "45"))
-        img = shoot("/World/ProbeTop", (cx, cy, top), (cx, cy, floor), focal=10.0)
-        if img: img.save(os.path.join(OUT, "probe_top.png")); report["render"].append("probe_top.png")
-        g = shoot("/World/ProbeGround", (cx, cy, floor + 1.7), (cx + 12, cy, floor + 1.0), focal=14.0)
-        if g: g.save(os.path.join(OUT, "probe_ground.png")); report["render"].append("probe_ground.png")
+        # angled bird's-eye views from two corners to reveal shelf rows + aisles in 3D
+        a = shoot("/World/P1", (14, 14, 12), (-6, -4, 1.0), focal=16.0)
+        if a: a.save(os.path.join(OUT, "probe_top.png")); report["render"].append("probe_top.png")
+        b = shoot("/World/P2", (-20, 14, 12), (-2, -4, 1.0), focal=16.0)
+        if b: b.save(os.path.join(OUT, "probe_ground.png")); report["render"].append("probe_ground.png")
         mark("probe done"); return
 
     # --- drive + chase film
