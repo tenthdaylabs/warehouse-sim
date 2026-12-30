@@ -1,12 +1,14 @@
 """Film a NVIDIA Nova Carter AMR working an aisle of NVIDIA's photorealistic warehouse.
 
 MODE=render  : cinematic chase clip of the robot driving (shelves stream past = speed).
-MODE=detect  : the same drive, with the robot's AI perception overlaid -- live labelled
-               detection boxes on the racks, pallets, boxes and forklift it sees. This is the
-               "machines that see" shot: the robot perceiving and classifying the warehouse.
+MODE=detect  : a slow navigating drive -- the robot weaves left/right down the aisle, its nose
+               steering into each turn, and swings wide around an obstacle in its path while its
+               AI perception overlay labels the racks, pallets, boxes and forklift. The obstacle
+               it is avoiding flashes red. This is the "sees and avoids" shot.
 MODE=probe   : 4-direction scouting shots from a mid-floor point.
 
 Env: AXIS, LANE, START, END, FRAMES, CAMBACK, CAMUP, CAMSIDE, WH, PX, PY
+     SWAY (weave amplitude m), CYC (weave cycles), AVAMP (avoid swing m), UAV (avoid point 0..1), AVW (avoid width)
 Outputs in ./out/ : wh_report.json, wh_hero.png, wh_drive.gif, wh_detect.gif, dir_*.png
 """
 import json, os, time, math
@@ -56,6 +58,11 @@ CAMBACK = float(os.environ.get("CAMBACK", "4.5"))
 CAMUP = float(os.environ.get("CAMUP", "1.9"))
 CAMSIDE = float(os.environ.get("CAMSIDE", "-2.5"))
 WH = int(os.environ.get("WH", "0"))
+SWAY = float(os.environ.get("SWAY", "1.05"))     # gentle left/right weave amplitude (m)
+CYC = float(os.environ.get("CYC", "1.6"))        # weave cycles over the run
+AVAMP = float(os.environ.get("AVAMP", "1.6"))    # how wide it swings to avoid (m)
+UAV = float(os.environ.get("UAV", "0.6"))        # where in the run the avoid happens (0..1)
+AVW = float(os.environ.get("AVW", "0.11"))       # avoid manoeuvre width
 
 WH_CANDIDATES = [
     "/Isaac/Environments/Simple_Warehouse/full_warehouse.usd",
@@ -104,7 +111,7 @@ def add_labels(stage):
                 pass
     return n
 
-def draw_boxes(rgb, bb):
+def draw_boxes(rgb, bb, avoiding=False):
     from PIL import Image, ImageDraw, ImageFont
     img = Image.fromarray(rgb[..., :3]).convert("RGB")
     d = ImageDraw.Draw(img)
@@ -135,7 +142,23 @@ def draw_boxes(rgb, bb):
         if w * h > 0.72 * W * H: continue                      # drop frame-filling boxes
         cand.append((w * h, x0, y0, x1, y1, cls))
     cand.sort(reverse=True)
-    for area, x0, y0, x1, y1, cls in cand[:22]:                # the prominent detections
+    shown = cand[:22]                                          # the prominent detections
+    # the "threat": the nearest obstacle dead ahead (big, centred, low in frame)
+    threat = -1
+    if avoiding:
+        best = 0
+        for idx, (area, x0, y0, x1, y1, cls) in enumerate(shown):
+            cxb = (x0 + x1) / 2; bottom = y1
+            if 0.28 * W < cxb < 0.72 * W and bottom > 0.42 * H and area > best:
+                best = area; threat = idx
+    for idx, (area, x0, y0, x1, y1, cls) in enumerate(shown):
+        if idx == threat:
+            d.rectangle([x0, y0, x1, y1], outline=(255, 40, 40), width=5)
+            tag = "avoiding"
+            tw = int(d.textlength(tag, font=font)) if hasattr(d, "textlength") else len(tag) * 8
+            d.rectangle([x0, max(0, y0 - 18), x0 + tw + 10, y0], fill=(255, 40, 40))
+            d.text((x0 + 5, max(0, y0 - 18)), tag, fill=(255, 255, 255), font=font)
+            continue
         col = COLORS[cls]
         d.rectangle([x0, y0, x1, y1], outline=col, width=3)
         if area >= 2600:                                       # label only the bigger ones (keeps it readable)
@@ -172,7 +195,7 @@ def main():
     mover = UsdGeom.Xformable(stage.GetPrimAtPath("/World/Robot"))
     t_op = mover.AddTranslateOp(); t_op.Set(Gf.Vec3d(cx, cy, 0.0))
     yaw = {"x+": 0.0, "x-": 180.0, "y+": 90.0, "y-": -90.0}[AXIS + ("+" if END >= START else "-")]
-    mover.AddRotateZOp().Set(yaw)
+    rot_op = mover.AddRotateZOp(); rot_op.Set(yaw)   # updated per-frame so the nose steers into turns
     carter = stage.DefinePrim("/World/Robot/Carter")
     carter.GetReferences().AddReference(root + CARTER)
     for _ in range(40): sim.update()
@@ -221,11 +244,20 @@ def main():
         bbox = rep.AnnotatorRegistry.get_annotator("bounding_box_2d_tight"); bbox.attach(hrp)
     for _ in range(10): sim.update()
 
+    def path_pos(u):
+        s = START + (END - START) * u
+        lat = LANE + SWAY * math.sin(u * CYC * 2 * math.pi) - AVAMP * math.exp(-((u - UAV) / AVW) ** 2)
+        return Gf.Vec3d(s, lat, seat) if AXIS == "x" else Gf.Vec3d(lat, s, seat)
+
     frames = []
     for i in range(FRAMES):
-        s = START + (END - START) * i / (FRAMES - 1)
-        p = Gf.Vec3d(s, LANE, seat) if AXIS == "x" else Gf.Vec3d(LANE, s, seat)
+        u = i / (FRAMES - 1)
+        p = path_pos(u)
         t_op.Set(p)
+        nxt = path_pos(min(1.0, u + 1.0 / (FRAMES - 1)))        # steer the nose into the turn
+        dv = nxt - p
+        if dv.GetLength() > 1e-6:
+            rot_op.Set(math.degrees(math.atan2(dv[1], dv[0])))
         eye = p - d * CAMBACK + Gf.Vec3d(0, 0, CAMUP) + perp * CAMSIDE
         tgt = p + d * 2.0 + Gf.Vec3d(0, 0, 0.3)
         ht.Set(eye); ho.Set(quat_look((eye[0], eye[1], eye[2]), (tgt[0], tgt[1], tgt[2])))
@@ -237,19 +269,19 @@ def main():
             arr = hd[..., :3]
             if detect:
                 try:
-                    arr = draw_boxes(hd, bbox.get_data())
+                    arr = draw_boxes(hd, bbox.get_data(), avoiding=abs(u - UAV) < AVW * 1.7)
                 except Exception as e:
                     report["errors"].append("draw %d: %s" % (i, e))
             im = Image.fromarray(arr); im.save(os.path.join(DR, "f%03d.png" % i)); frames.append(im.copy())
             if i == FRAMES // 3: im.save(os.path.join(OUT, "wh_hero.png"))
         report["frames"] += 1
-        mark("  frame %d/%d %s=%.2f" % (i + 1, FRAMES, AXIS, s))
+        mark("  frame %d/%d u=%.2f" % (i + 1, FRAMES, u))
     if frames:
         small = [f.resize((560, 315)) for f in frames]
         pal = small[0].convert("P", palette=Image.ADAPTIVE, colors=160)
         q = [f.quantize(palette=pal, dither=Image.NONE) for f in small]
         name = "wh_detect.gif" if detect else "wh_drive.gif"
-        q[0].save(os.path.join(OUT, name), save_all=True, append_images=q[1:], duration=65, loop=0, optimize=True)
+        q[0].save(os.path.join(OUT, name), save_all=True, append_images=q[1:], duration=90, loop=0, optimize=True)
         report["render"].append(name)
     mark("M8 done frames=%d labeled=%d" % (report["frames"], report["labeled"]))
 
