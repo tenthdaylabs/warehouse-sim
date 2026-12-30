@@ -90,15 +90,12 @@ def main():
     for _ in range(60): sim.update()
     stage = ctx.get_stage()
 
-    # bounds of the whole environment (to locate the floor + extents)
+    # Isaac warehouses sit on a floor at z=0. Computing a bbox over the whole scene is far too
+    # slow on a big environment, so use a fixed floor and a configurable centre instead.
     cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render])
-    rng = cache.ComputeWorldBound(stage.GetPrimAtPath("/")).ComputeAlignedRange()
-    mn, mx = rng.GetMin(), rng.GetMax()
-    report["bounds"] = [round(v, 1) for v in (mn[0], mn[1], mn[2], mx[0], mx[1], mx[2])]
-    cx, cy = (mn[0] + mx[0]) / 2.0, (mn[1] + mx[1]) / 2.0
-    floor = mn[2]
-    mark("bounds x[%.1f,%.1f] y[%.1f,%.1f] z[%.1f,%.1f] center(%.1f,%.1f) floor=%.2f"
-         % (mn[0], mx[0], mn[1], mx[1], mn[2], mx[2], cx, cy, floor))
+    floor = 0.0
+    cx = float(os.environ.get("CX", "0")); cy = float(os.environ.get("CY", "0"))
+    mark("center(%.1f,%.1f) floor=%.2f" % (cx, cy, floor))
 
     # seat Nova Carter
     UsdGeom.Xform.Define(stage, "/World/Robot")
@@ -117,10 +114,11 @@ def main():
     import omni.replicator.core as rep
     from PIL import Image
 
-    def shoot(path, eye, tgt, res=(960, 540), subf=12):
+    def shoot(path, eye, tgt, res=(960, 540), subf=12, focal=None):
         cam = UsdGeom.Camera.Define(stage, path)
+        if focal: cam.CreateFocalLengthAttr(focal)
         cx_ = UsdGeom.Xformable(cam)
-        cx_.AddTranslateOp().Set(Gf.Vec3d(*eye)); cx_.AddOrientOp().Set(quat_look(eye, tgt))
+        cx_.AddTranslateOp().Set(Gf.Vec3d(*eye)); cx_.AddOrientOp().Set(quat_look(eye, tgt, up=(0, 1, 0) if abs(eye[2] - tgt[2]) > 5 else (0, 0, 1)))
         rp = rep.create.render_product(path, res)
         ann = rep.AnnotatorRegistry.get_annotator("rgb"); ann.attach(rp)
         for _ in range(6): sim.update()
@@ -132,10 +130,10 @@ def main():
         return img
 
     if MODE == "probe":
-        top = max(mx[2] + 8.0, 18.0)
-        img = shoot("/World/ProbeTop", (cx, cy, top), (cx, cy, floor))
+        top = float(os.environ.get("TOP", "45"))
+        img = shoot("/World/ProbeTop", (cx, cy, top), (cx, cy, floor), focal=10.0)
         if img: img.save(os.path.join(OUT, "probe_top.png")); report["render"].append("probe_top.png")
-        g = shoot("/World/ProbeGround", (mn[0] + 2.0, cy, floor + 1.7), (mx[0], cy, floor + 0.8))
+        g = shoot("/World/ProbeGround", (cx, cy, floor + 1.7), (cx + 12, cy, floor + 1.0), focal=14.0)
         if g: g.save(os.path.join(OUT, "probe_ground.png")); report["render"].append("probe_ground.png")
         mark("probe done"); return
 
