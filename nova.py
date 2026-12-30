@@ -1,22 +1,26 @@
 """Put a real NVIDIA Nova Carter AMR in the SheetZero warehouse and film it working an aisle.
 
-Unlike run.py's hand-built box-on-wheels, this references the actual Nova Carter robot from
-the Isaac Sim asset library -- the mobile base that ships modelled with its 3D lidar, stereo
-and fisheye cameras and IMU. It drives down a rack aisle and, in one pass, renders:
-  - a chase-camera hero clip of the robot moving through the factory   (nova_drive.gif)
-  - the onboard forward camera: RGB next to the ground-truth labels     (nova_perceive.gif)
-    carried from the drawing, the thing a real detector would be scored against.
+References the actual Nova Carter robot from the Isaac Sim asset library (modelled with its 3D
+lidar, Hawk stereo and Owl fisheye cameras and IMU) and drives it down a rack aisle. In one
+pass it renders:
+  - a FIXED wide hero camera: the robot drives away down a brightly-lit warehouse aisle and
+    recedes into the distance, so the motion and the factory both read clearly  (nova_drive.gif)
+  - the onboard forward camera: RGB next to the ground-truth labels carried from the drawing,
+    the thing a real detector would be scored against                           (nova_perceive.gif)
+
+Design notes:
+  - Cameras are created ONCE (hero is static; the onboard camera is parented to the robot so it
+    travels with it). Nothing is allocated per frame, so VRAM stays flat on a 16 GB card.
+  - Robot moves by a kinematic glide of /World/Robot (reliable); the fixed camera is what makes
+    the motion visible.
 
 Env:
-  PROBE=1   resolve the Nova Carter asset path, print its bbox + camera prims, and exit
-            (cheap -- run this first to confirm seating and orientation).
-  FRAMES    film checkpoints (default 24)
+  PROBE=1   resolve the asset, print bbox + camera prims, and exit (cheap sanity check)
+  FRAMES    film checkpoints (default 30)
   YAW       robot heading in degrees about Z (default 0 = facing +X, the drive direction)
 
 Outputs in ./out/ : nova_report.json, nova_hero.png, nova_drive.gif,
                     nova_perceive_hero.png, nova_perceive.gif, drive/f###.png, onboard/f###.png
-
-    ~/miniconda3/envs/isaac/bin/python nova.py        # or /isaac/bin/python nova.py
 """
 import json, os, time, math
 import numpy as np
@@ -33,7 +37,7 @@ OUT = os.path.join(HERE, "out"); os.makedirs(OUT, exist_ok=True)
 DRIVE = os.path.join(OUT, "drive"); os.makedirs(DRIVE, exist_ok=True)
 OB = os.path.join(OUT, "onboard"); os.makedirs(OB, exist_ok=True)
 USD_PATH = os.path.join(HERE, "model.usd")
-FRAMES = int(os.environ.get("FRAMES", "24"))
+FRAMES = int(os.environ.get("FRAMES", "30"))
 YAW = float(os.environ.get("YAW", "0"))
 PROBE = os.environ.get("PROBE", "") not in ("", "0")
 
@@ -44,7 +48,6 @@ mark("M3 SimulationApp up")
 import omni.usd, omni.timeline, omni.client
 from pxr import Usd, UsdGeom, UsdLux, UsdPhysics, UsdShade, Gf
 
-# Semantic labelling moved namespaces across Isaac versions. Resolve a single apply fn.
 def _semantics_fn():
     for mod in ("isaacsim.core.utils.semantics", "omni.isaac.core.utils.semantics"):
         try:
@@ -63,7 +66,6 @@ def _semantics_fn():
         return None
 APPLY_SEM = _semantics_fn()
 
-# Isaac asset root helper moved between namespaces across versions
 try:
     from isaacsim.storage.native import get_assets_root_path
 except Exception:
@@ -76,8 +78,6 @@ CARTER_CANDIDATES = [
     "/Isaac/Robots/NVIDIA/NovaCarter/nova_carter.usd",
     "/Isaac/Robots/Carter/nova_carter_sensors.usd",
     "/Isaac/Robots/Carter/nova_carter.usd",
-    "/Isaac/Robots/Nova_Carter/nova_carter_sensors.usd",
-    "/Isaac/Robots/Nova_Carter/nova_carter.usd",
 ]
 
 PALETTE = {"wall": (196, 84, 58), "floor": (58, 94, 140), "rack": (232, 150, 62),
@@ -96,11 +96,34 @@ def label_of(prim):
                 return str(v)
     return None
 
-def add_lights(stage):
-    UsdLux.DomeLight.Define(stage, "/World/Lights/Dome").CreateIntensityAttr(750.0)
+def quat_look(eye, target, up=(0, 0, 1)):
+    """Quaternion that aims a USD camera (looks down its local -Z, +Y up) from eye toward target."""
+    eye = Gf.Vec3d(*eye); tgt = Gf.Vec3d(*target); up = Gf.Vec3d(*up)
+    fwd = (tgt - eye).GetNormalized()
+    right = Gf.Cross(fwd, up).GetNormalized()
+    tup = Gf.Cross(right, fwd)
+    m = Gf.Matrix4d(right[0], right[1], right[2], 0,
+                    tup[0], tup[1], tup[2], 0,
+                    -fwd[0], -fwd[1], -fwd[2], 0,
+                    0, 0, 0, 1)
+    return Gf.Quatf(m.ExtractRotationQuat())
+
+def add_lights(stage, x0, x1, aisle_y, rack_top):
+    """Bright, even warehouse lighting: sky dome + sun + a row of overhead bay lights."""
+    UsdLux.DomeLight.Define(stage, "/World/Lights/Dome").CreateIntensityAttr(1400.0)
     sun = UsdLux.DistantLight.Define(stage, "/World/Lights/Sun")
-    sun.CreateIntensityAttr(2500.0); sun.CreateAngleAttr(1.0)
-    UsdGeom.Xformable(sun.GetPrim()).AddRotateXYZOp().Set(Gf.Vec3f(-50.0, 10.0, 0.0))
+    sun.CreateIntensityAttr(3200.0); sun.CreateAngleAttr(1.5)
+    UsdGeom.Xformable(sun.GetPrim()).AddRotateXYZOp().Set(Gf.Vec3f(-55.0, 12.0, 0.0))
+    bays = 6
+    zh = max(rack_top + 1.2, 4.0)
+    for i in range(bays):
+        x = x0 + (x1 - x0) * (i + 0.5) / bays
+        r = UsdLux.RectLight.Define(stage, "/World/Lights/Bay%d" % i)
+        r.CreateIntensityAttr(12000.0); r.CreateWidthAttr(2.4); r.CreateHeightAttr(2.4)
+        xf = UsdGeom.Xformable(r.GetPrim())
+        xf.AddTranslateOp().Set(Gf.Vec3d(x, aisle_y, zh))
+        xf.AddRotateXYZOp().Set(Gf.Vec3f(-90.0, 0.0, 0.0))   # face straight down
+    return bays
 
 def hide_ceiling(stage):
     n = 0
@@ -112,8 +135,7 @@ def hide_ceiling(stage):
 def add_semantics(stage):
     n = 0
     if APPLY_SEM is None:
-        report["errors"].append("no semantics API available")
-        return 0
+        report["errors"].append("no semantics API available"); return 0
     for p in stage.Traverse():
         lc = label_of(p)
         if lc:
@@ -155,16 +177,14 @@ def resolve_carter():
     if not root:
         return None, None
     for rel in CARTER_CANDIDATES:
-        url = root + rel
-        res, _ = omni.client.stat(url)
+        res, _ = omni.client.stat(root + rel)
         if res == omni.client.Result.OK:
             return root, rel
     return root, None
 
 def local_bbox(stage, path):
     cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render])
-    r = cache.ComputeWorldBound(stage.GetPrimAtPath(path)).ComputeAlignedRange()
-    return r
+    return cache.ComputeWorldBound(stage.GetPrimAtPath(path)).ComputeAlignedRange()
 
 def colorize(ids, id2lab):
     h, w = ids.shape
@@ -173,11 +193,10 @@ def colorize(ids, id2lab):
     for sid, lab in id2lab.items():
         cls = lab.get("class", "").lower()
         mask = ids == int(sid)
-        c = int(mask.sum())
         if cls in PALETTE:
             out[mask] = PALETTE[cls]
         if cls not in ("background", "unlabelled", ""):
-            counts[cls] = counts.get(cls, 0) + c
+            counts[cls] = counts.get(cls, 0) + int(mask.sum())
     return out, counts
 
 def main():
@@ -193,109 +212,107 @@ def main():
             report["labelled"] += 1
 
     report["semantics"] = add_semantics(stage)
-    add_lights(stage); hide_ceiling(stage)
+    hide_ceiling(stage)
     AISLE_Y, x0, x1, rack_top, floor_top = rack_aisle(stage)
+    add_lights(stage, x0, x1, AISLE_Y, rack_top)
     report["aisle"] = [round(AISLE_Y, 2), round(x0, 1), round(x1, 1), round(rack_top, 1)]
     mark("M5 aisle y=%.2f x %.1f..%.1f rack_top=%.1f floor_top=%.2f semantics=%d"
          % (AISLE_Y, x0, x1, rack_top, floor_top, report["semantics"]))
 
-    # --- reference the real Nova Carter asset
     root, rel = resolve_carter()
     report["asset_root"] = root; report["carter_asset"] = rel
-    mark("M6 asset_root=%s  carter=%s" % (root, rel))
+    mark("M6 asset_root=%s carter=%s" % (root, rel))
     if not rel:
         report["errors"].append("Nova Carter asset not found under %s" % root); return
 
     UsdGeom.Xform.Define(stage, "/World/Robot")
     mover = UsdGeom.Xformable(stage.GetPrimAtPath("/World/Robot"))
-    t_op = mover.AddTranslateOp(); t_op.Set(Gf.Vec3d(x0, AISLE_Y, floor_top))
-    r_op = mover.AddRotateZOp(); r_op.Set(YAW)
+    t_op = mover.AddTranslateOp(); t_op.Set(Gf.Vec3d(x0, AISLE_Y, 0.0))
+    mover.AddRotateZOp().Set(YAW)
     carter = stage.DefinePrim("/World/Robot/Carter")
     carter.GetReferences().AddReference(root + rel)
-    for _ in range(40): sim.update()        # let the reference + payloads load
-
-    # seat it on the floor: measure the robot's world bbox at translate z=0, drop so its base sits on floor_top
-    t_op.Set(Gf.Vec3d(x0, AISLE_Y, 0.0)); sim.update()
+    for _ in range(40): sim.update()
     bb = local_bbox(stage, "/World/Robot/Carter")
-    minz = bb.GetMin()[2] if not bb.IsEmpty() else 0.0
-    seat_z = floor_top - minz
+    seat_z = floor_top - (bb.GetMin()[2] if not bb.IsEmpty() else 0.0)
     report["seat_z"] = round(seat_z, 3)
     t_op.Set(Gf.Vec3d(x0, AISLE_Y, seat_z))
     sim.update()
-    mark("M7 carter bbox minz=%.3f seat_z=%.3f size=%s"
-         % (minz, seat_z, None if bb.IsEmpty() else [round(v, 2) for v in (bb.GetSize())]))
+    mark("M7 carter seat_z=%.3f size=%s" % (seat_z, None if bb.IsEmpty() else [round(v, 2) for v in bb.GetSize()]))
 
     if PROBE:
         cams = [str(p.GetPath()) for p in stage.Traverse()
                 if p.GetTypeName() == "Camera" and "/World/Robot" in str(p.GetPath())]
         report["cameras"] = cams
-        mark("M7p PROBE cameras under robot: %s" % cams[:12])
-        return
-
-    # trajectory down the aisle (kinematic glide -- reliable)
-    traj = [(x0 + (x1 - x0) * i / (FRAMES - 1), AISLE_Y) for i in range(FRAMES)]
-    report["traj"] = [round(t[0], 1) for t in traj]
+        mark("M7p PROBE cameras: %s" % cams[:12]); return
 
     import omni.replicator.core as rep
     from PIL import Image
-    cam_h = min(2.2, rack_top - 0.5)
+
+    # --- hero camera: FIXED, behind the start of the aisle and above it, looking down the aisle.
+    #     The robot drives away from it and recedes -> motion + factory depth both read.
+    eye = (x0 - 6.0, AISLE_Y, 2.5)
+    tgt = (x0 + 9.0, AISLE_Y, 0.6)
+    hero = UsdGeom.Camera.Define(stage, "/World/HeroCam")
+    hx = UsdGeom.Xformable(hero)
+    hx.AddTranslateOp().Set(Gf.Vec3d(*eye)); hx.AddOrientOp().Set(quat_look(eye, tgt))
+    hero.CreateFocalLengthAttr(20.0)
+    hero_rp = rep.create.render_product("/World/HeroCam", (960, 540))
+    hero_rgb = rep.AnnotatorRegistry.get_annotator("rgb"); hero_rgb.attach(hero_rp)
+
+    # --- onboard camera: child of the robot (travels with it), fixed forward (+X) facing.
+    ob = UsdGeom.Camera.Define(stage, "/World/Robot/OnboardCam")
+    ox = UsdGeom.Xformable(ob)
+    ox.AddTranslateOp().Set(Gf.Vec3d(0.42, 0.0, 0.55))
+    ox.AddOrientOp().Set(quat_look((0, 0, 0), (7.0, 0.0, -0.3)))   # local frame (robot yaw=0)
+    ob_rp = rep.create.render_product("/World/Robot/OnboardCam", (640, 360))
+    ob_rgb = rep.AnnotatorRegistry.get_annotator("rgb"); ob_rgb.attach(ob_rp)
+    ob_seg = rep.AnnotatorRegistry.get_annotator("semantic_segmentation"); ob_seg.attach(ob_rp)
+
+    for _ in range(10): sim.update()
+
+    traj = [x0 + (x1 - x0) * i / (FRAMES - 1) for i in range(FRAMES)]
+    report["traj"] = [round(x, 1) for x in traj]
     hero_frames, perc_frames = [], []
-    totals = {}; px_per_frame = 640 * 360
+    totals = {}; px = 640 * 360
 
     for i in range(FRAMES):
-        x, y = traj[i]
-        t_op.Set(Gf.Vec3d(x, y, seat_z))
-        for _ in range(4): sim.update()
+        x = traj[i]
+        t_op.Set(Gf.Vec3d(x, AISLE_Y, seat_z))
+        for _ in range(3): sim.update()
+        rep.orchestrator.step(rt_subframes=12)
+        for _ in range(1): sim.update()
 
-        # chase / hero camera
-        cam_x = max(x - 6.0, x0 - 4.0, 1.5)
-        ch = rep.create.camera(position=(cam_x, y, cam_h), look_at=(x + 3.0, y, floor_top + 0.6))
-        chp = rep.create.render_product(ch, (960, 540))
-        a_rgb = rep.AnnotatorRegistry.get_annotator("rgb"); a_rgb.attach(chp)
-
-        # onboard forward camera (robot sensor height), RGB + ground-truth labels
-        ob = rep.create.camera(position=(x + 0.35, y, floor_top + 0.55),
-                               look_at=(x + 7.0, y, floor_top + 0.4))
-        obp = rep.create.render_product(ob, (640, 360))
-        o_rgb = rep.AnnotatorRegistry.get_annotator("rgb"); o_rgb.attach(obp)
-        o_seg = rep.AnnotatorRegistry.get_annotator("semantic_segmentation"); o_seg.attach(obp)
-
-        for _ in range(8): sim.update()
-        rep.orchestrator.step(rt_subframes=16)
-        for _ in range(2): sim.update()
-
-        hd = a_rgb.get_data()
+        hd = hero_rgb.get_data()
         if hd is not None and len(hd):
             him = Image.fromarray(hd[..., :3])
             him.save(os.path.join(DRIVE, "f%03d.png" % i)); hero_frames.append(him.copy())
-            if i == FRAMES // 2:
+            if i == FRAMES // 3:
                 him.save(os.path.join(OUT, "nova_hero.png")); report["render"].append("nova_hero.png")
 
-        rd = o_rgb.get_data(); sd = o_seg.get_data()
+        rd = ob_rgb.get_data(); sd = ob_seg.get_data()
         if rd is not None and len(rd) and isinstance(sd, dict):
             ids = np.asarray(sd["data"]); id2lab = sd["info"]["idToLabels"]
             seg_rgb, counts = colorize(ids, id2lab)
             for c, v in counts.items(): totals[c] = totals.get(c, 0) + v
-            left = Image.fromarray(rd[..., :3]); right = Image.fromarray(seg_rgb)
-            combo = Image.new("RGB", (1280, 360)); combo.paste(left, (0, 0)); combo.paste(right, (640, 0))
+            combo = Image.new("RGB", (1280, 360))
+            combo.paste(Image.fromarray(rd[..., :3]), (0, 0)); combo.paste(Image.fromarray(seg_rgb), (640, 0))
             combo.save(os.path.join(OB, "f%03d.png" % i)); perc_frames.append(combo)
-            if i == FRAMES // 2:
+            if i == FRAMES // 3:
                 combo.save(os.path.join(OUT, "nova_perceive_hero.png"))
         report["frames"] += 1
         mark("  frame %d/%d x=%.2f" % (i + 1, FRAMES, x))
 
     if hero_frames:
-        small = [f.resize((640, 360)) for f in hero_frames]
-        small[0].save(os.path.join(OUT, "nova_drive.gif"), save_all=True,
-                      append_images=small[1:], duration=140, loop=0)
+        hero_frames[0].save(os.path.join(OUT, "nova_drive.gif"), save_all=True,
+                            append_images=hero_frames[1:], duration=110, loop=0)
         report["render"].append("nova_drive.gif")
     if perc_frames:
         small = [f.resize((900, 253)) for f in perc_frames]
         small[0].save(os.path.join(OUT, "nova_perceive.gif"), save_all=True,
-                      append_images=small[1:], duration=180, loop=0)
+                      append_images=small[1:], duration=150, loop=0)
         report["render"].append("nova_perceive.gif")
     report["classes"] = totals
-    report["coverage_pct"] = {c: round(100.0 * v / (report["frames"] * px_per_frame), 1)
+    report["coverage_pct"] = {c: round(100.0 * v / (report["frames"] * px), 1)
                               for c, v in totals.items()} if report["frames"] else {}
     mark("M8 done frames=%d coverage=%s" % (report["frames"], report["coverage_pct"]))
 
