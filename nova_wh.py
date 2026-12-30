@@ -1,22 +1,13 @@
-"""Film a NVIDIA Nova Carter AMR driving down an aisle of NVIDIA's photorealistic warehouse.
+"""Film a NVIDIA Nova Carter AMR working an aisle of NVIDIA's photorealistic warehouse.
 
-This is the hero clip for the site: a real robot moving through a real-looking factory. It opens
-one of Isaac Sim's stock warehouse environments (steel shelving, pallets, boxes, concrete floor,
-ceiling lighting), drops in the Nova Carter, and drives it down an aisle with a chase camera that
-follows the robot -- so the shelves stream past (that is what reads as speed) while the robot stays
-large and clearly a robot.
+MODE=render  : cinematic chase clip of the robot driving (shelves stream past = speed).
+MODE=detect  : the same drive, with the robot's AI perception overlaid -- live labelled
+               detection boxes on the racks, pallets, boxes and forklift it sees. This is the
+               "machines that see" shot: the robot perceiving and classifying the warehouse.
+MODE=probe   : 4-direction scouting shots from a mid-floor point.
 
-Env:
-  MODE=probe   open the warehouse, print its bounds, render a top-down map + a ground shot, exit.
-  MODE=render  (default) drive the robot and film the chase clip.
-  AXIS         drive axis, "x" or "y" (default x)
-  LANE         the perpendicular coordinate of the aisle centreline (default 0)
-  START,END    drive from START to END along AXIS (metres)
-  FRAMES       number of frames (default 48)
-  CAMBACK,CAMUP,CAMSIDE   chase camera offset behind/above/beside the robot
-  WH           warehouse index 0..3 (0=full_warehouse)
-
-Outputs in ./out/ : wh_report.json, probe_top.png, probe_ground.png, wh_hero.png, wh_drive.gif
+Env: AXIS, LANE, START, END, FRAMES, CAMBACK, CAMUP, CAMSIDE, WH, PX, PY
+Outputs in ./out/ : wh_report.json, wh_hero.png, wh_drive.gif, wh_detect.gif, dir_*.png
 """
 import json, os, time, math
 import numpy as np
@@ -33,6 +24,24 @@ try:
 except Exception:
     from omni.isaac.core.utils.nucleus import get_assets_root_path
 
+def _semantics_fn():
+    for mod in ("isaacsim.core.utils.semantics", "omni.isaac.core.utils.semantics"):
+        try:
+            m = __import__(mod, fromlist=["add_update_semantics"])
+            fn = getattr(m, "add_update_semantics")
+            return lambda prim, lc: fn(prim, semantic_label=lc, type_label="class")
+        except Exception:
+            pass
+    try:
+        from pxr import Semantics
+        def _apply(prim, lc):
+            s = Semantics.SemanticsAPI.Apply(prim, "Semantics")
+            s.CreateSemanticTypeAttr().Set("class"); s.CreateSemanticDataAttr().Set(lc)
+        return _apply
+    except Exception:
+        return None
+APPLY_SEM = _semantics_fn()
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "out"); os.makedirs(OUT, exist_ok=True)
 DR = os.path.join(OUT, "wh"); os.makedirs(DR, exist_ok=True)
@@ -40,12 +49,12 @@ DR = os.path.join(OUT, "wh"); os.makedirs(DR, exist_ok=True)
 MODE = os.environ.get("MODE", "render")
 AXIS = os.environ.get("AXIS", "x")
 LANE = float(os.environ.get("LANE", "0"))
-START = float(os.environ.get("START", "-12"))
-END = float(os.environ.get("END", "12"))
-FRAMES = int(os.environ.get("FRAMES", "48"))
-CAMBACK = float(os.environ.get("CAMBACK", "4.0"))
+START = float(os.environ.get("START", "-21"))
+END = float(os.environ.get("END", "-2"))
+FRAMES = int(os.environ.get("FRAMES", "44"))
+CAMBACK = float(os.environ.get("CAMBACK", "4.5"))
 CAMUP = float(os.environ.get("CAMUP", "1.9"))
-CAMSIDE = float(os.environ.get("CAMSIDE", "1.2"))
+CAMSIDE = float(os.environ.get("CAMSIDE", "-2.5"))
 WH = int(os.environ.get("WH", "0"))
 
 WH_CANDIDATES = [
@@ -55,8 +64,11 @@ WH_CANDIDATES = [
     "/Isaac/Environments/Simple_Warehouse/warehouse.usd",
 ]
 CARTER = "/Isaac/Robots/NVIDIA/NovaCarter/nova_carter.usd"
+LABEL_RULES = [("rack", ("rack", "shelf")), ("box", ("cardbox", "carton", "cardboard")),
+               ("pallet", ("palette", "pallet")), ("forklift", ("forklift",))]
+COLORS = {"rack": (255, 165, 0), "box": (255, 210, 60), "pallet": (0, 210, 210), "forklift": (240, 70, 70)}
 
-report = {"warehouse": None, "bounds": None, "carter_seat": None, "frames": 0, "render": [], "errors": []}
+report = {"warehouse": None, "carter_seat": None, "frames": 0, "render": [], "labeled": 0, "errors": []}
 
 def quat_look(eye, target, up=(0, 0, 1)):
     eye = Gf.Vec3d(*eye); tgt = Gf.Vec3d(*target); up = Gf.Vec3d(*up)
@@ -72,6 +84,59 @@ def stat_ok(url):
         res, _ = omni.client.stat(url); return res == omni.client.Result.OK
     except Exception:
         return False
+
+def add_labels(stage):
+    chosen, n = [], 0
+    for p in stage.Traverse():
+        nm = p.GetName().lower()
+        cls = None
+        for c, keys in LABEL_RULES:
+            if any(k in nm for k in keys): cls = c; break
+        if not cls:
+            continue
+        path = str(p.GetPath())
+        if any(path.startswith(a + "/") for a in chosen):   # object-level only, skip sub-meshes
+            continue
+        if APPLY_SEM:
+            try:
+                APPLY_SEM(p, cls); chosen.append(path); n += 1
+            except Exception:
+                pass
+    return n
+
+def draw_boxes(rgb, bb):
+    from PIL import Image, ImageDraw, ImageFont
+    img = Image.fromarray(rgb[..., :3]).convert("RGB")
+    d = ImageDraw.Draw(img)
+    try:
+        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 15)
+    except Exception:
+        font = ImageFont.load_default()
+    W, H = img.size
+    data = bb.get("data"); info = bb.get("info") or {}
+    id2lab = info.get("idToLabels") or {}
+    if data is None or not len(data):
+        return np.asarray(img)
+    def lab_of(sid):
+        v = id2lab.get(sid) or id2lab.get(str(sid)) or id2lab.get(int(sid) if str(sid).isdigit() else sid)
+        if isinstance(v, dict): return (v.get("class") or "").lower()
+        return (str(v) if v else "").lower()
+    for row in data:
+        try:
+            sid = row["semanticId"]; x0 = int(row["x_min"]); y0 = int(row["y_min"]); x1 = int(row["x_max"]); y1 = int(row["y_max"])
+        except Exception:
+            continue
+        cls = lab_of(sid)
+        if cls not in COLORS: continue
+        x0 = max(0, x0); y0 = max(0, y0); x1 = min(W - 1, x1); y1 = min(H - 1, y1)
+        if x1 - x0 < 8 or y1 - y0 < 8: continue
+        if (x1 - x0) * (y1 - y0) > 0.72 * W * H: continue       # skip frame-filling boxes
+        col = COLORS[cls]
+        d.rectangle([x0, y0, x1, y1], outline=col, width=3)
+        tw = int(d.textlength(cls, font=font)) if hasattr(d, "textlength") else len(cls) * 8
+        d.rectangle([x0, max(0, y0 - 17), x0 + tw + 8, y0], fill=col)
+        d.text((x0 + 4, max(0, y0 - 17)), cls, fill=(20, 20, 20), font=font)
+    return np.asarray(img)
 
 def main():
     root = get_assets_root_path()
@@ -89,15 +154,14 @@ def main():
     ctx = omni.usd.get_context(); ctx.open_stage(root + wh_rel)
     for _ in range(60): sim.update()
     stage = ctx.get_stage()
-
-    # Isaac warehouses sit on a floor at z=0. Computing a bbox over the whole scene is far too
-    # slow on a big environment, so use a fixed floor and a configurable centre instead.
-    cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render])
     floor = 0.0
     cx = float(os.environ.get("CX", "0")); cy = float(os.environ.get("CY", "0"))
-    mark("center(%.1f,%.1f) floor=%.2f" % (cx, cy, floor))
+    cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render])
 
-    # seat Nova Carter
+    if MODE == "detect":
+        report["labeled"] = add_labels(stage)
+        mark("labeled %d objects" % report["labeled"])
+
     UsdGeom.Xform.Define(stage, "/World/Robot")
     mover = UsdGeom.Xformable(stage.GetPrimAtPath("/World/Robot"))
     t_op = mover.AddTranslateOp(); t_op.Set(Gf.Vec3d(cx, cy, 0.0))
@@ -117,10 +181,10 @@ def main():
     def shoot(path, eye, tgt, res=(960, 540), subf=12, focal=None):
         cam = UsdGeom.Camera.Define(stage, path)
         if focal: cam.CreateFocalLengthAttr(focal)
-        cx_ = UsdGeom.Xformable(cam)
+        xf = UsdGeom.Xformable(cam)
         hdist = ((eye[0] - tgt[0]) ** 2 + (eye[1] - tgt[1]) ** 2) ** 0.5
         up = (0, 1, 0) if (eye[2] - tgt[2]) > 3 * max(hdist, 0.01) else (0, 0, 1)
-        cx_.AddTranslateOp().Set(Gf.Vec3d(*eye)); cx_.AddOrientOp().Set(quat_look(eye, tgt, up=up))
+        xf.AddTranslateOp().Set(Gf.Vec3d(*eye)); xf.AddOrientOp().Set(quat_look(eye, tgt, up=up))
         rp = rep.create.render_product(path, res)
         ann = rep.AnnotatorRegistry.get_annotator("rgb"); ann.attach(rp)
         for _ in range(6): sim.update()
@@ -138,7 +202,7 @@ def main():
             if img: img.save(os.path.join(OUT, "dir_%s.png" % nm)); report["render"].append("dir_%s.png" % nm)
         mark("probe done"); return
 
-    # --- drive + chase film
+    # chase camera that follows the robot
     d = {"x": Gf.Vec3d(1, 0, 0), "y": Gf.Vec3d(0, 1, 0)}[AXIS]
     if END < START: d = -d
     perp = Gf.Vec3d(-d[1], d[0], 0)
@@ -146,13 +210,15 @@ def main():
     ht = UsdGeom.Xformable(hero).AddTranslateOp(); ho = UsdGeom.Xformable(hero).AddOrientOp()
     hrp = rep.create.render_product("/World/HeroCam", (960, 540))
     hrgb = rep.AnnotatorRegistry.get_annotator("rgb"); hrgb.attach(hrp)
+    detect = MODE == "detect"
+    if detect:
+        bbox = rep.AnnotatorRegistry.get_annotator("bounding_box_2d_tight"); bbox.attach(hrp)
     for _ in range(10): sim.update()
 
     frames = []
     for i in range(FRAMES):
         s = START + (END - START) * i / (FRAMES - 1)
-        if AXIS == "x": p = Gf.Vec3d(s, LANE, seat)
-        else: p = Gf.Vec3d(LANE, s, seat)
+        p = Gf.Vec3d(s, LANE, seat) if AXIS == "x" else Gf.Vec3d(LANE, s, seat)
         t_op.Set(p)
         eye = p - d * CAMBACK + Gf.Vec3d(0, 0, CAMUP) + perp * CAMSIDE
         tgt = p + d * 2.0 + Gf.Vec3d(0, 0, 0.3)
@@ -162,16 +228,24 @@ def main():
         for _ in range(1): sim.update()
         hd = hrgb.get_data()
         if hd is not None and len(hd):
-            im = Image.fromarray(hd[..., :3]); im.save(os.path.join(DR, "f%03d.png" % i)); frames.append(im.copy())
+            arr = hd[..., :3]
+            if detect:
+                try:
+                    arr = draw_boxes(hd, bbox.get_data())
+                except Exception as e:
+                    report["errors"].append("draw %d: %s" % (i, e))
+            im = Image.fromarray(arr); im.save(os.path.join(DR, "f%03d.png" % i)); frames.append(im.copy())
             if i == FRAMES // 3: im.save(os.path.join(OUT, "wh_hero.png"))
         report["frames"] += 1
         mark("  frame %d/%d %s=%.2f" % (i + 1, FRAMES, AXIS, s))
     if frames:
-        small = [f.resize((640, 360)) for f in frames]
-        small[0].save(os.path.join(OUT, "wh_drive.gif"), save_all=True,
-                      append_images=small[1:], duration=70, loop=0, optimize=True)
-        report["render"].append("wh_drive.gif")
-    mark("M8 done frames=%d" % report["frames"])
+        small = [f.resize((560, 315)) for f in frames]
+        pal = small[0].convert("P", palette=Image.ADAPTIVE, colors=160)
+        q = [f.quantize(palette=pal, dither=Image.NONE) for f in small]
+        name = "wh_detect.gif" if detect else "wh_drive.gif"
+        q[0].save(os.path.join(OUT, name), save_all=True, append_images=q[1:], duration=65, loop=0, optimize=True)
+        report["render"].append(name)
+    mark("M8 done frames=%d labeled=%d" % (report["frames"], report["labeled"]))
 
 try:
     main()
