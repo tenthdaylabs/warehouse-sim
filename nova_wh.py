@@ -121,6 +121,7 @@ def draw_boxes(rgb, bb):
         v = id2lab.get(sid) or id2lab.get(str(sid)) or id2lab.get(int(sid) if str(sid).isdigit() else sid)
         if isinstance(v, dict): return (v.get("class") or "").lower()
         return (str(v) if v else "").lower()
+    cand = []
     for row in data:
         try:
             sid = row["semanticId"]; x0 = int(row["x_min"]); y0 = int(row["y_min"]); x1 = int(row["x_max"]); y1 = int(row["y_max"])
@@ -129,8 +130,12 @@ def draw_boxes(rgb, bb):
         cls = lab_of(sid)
         if cls not in COLORS: continue
         x0 = max(0, x0); y0 = max(0, y0); x1 = min(W - 1, x1); y1 = min(H - 1, y1)
-        if x1 - x0 < 8 or y1 - y0 < 8: continue
-        if (x1 - x0) * (y1 - y0) > 0.72 * W * H: continue       # skip frame-filling boxes
+        w, h = x1 - x0, y1 - y0
+        if w < 46 or h < 46: continue                          # drop tiny clutter
+        if w * h > 0.72 * W * H: continue                      # drop frame-filling boxes
+        cand.append((w * h, x0, y0, x1, y1, cls))
+    cand.sort(reverse=True)
+    for _, x0, y0, x1, y1, cls in cand[:14]:                   # keep the most prominent detections
         col = COLORS[cls]
         d.rectangle([x0, y0, x1, y1], outline=col, width=3)
         tw = int(d.textlength(cls, font=font)) if hasattr(d, "textlength") else len(cls) * 8
