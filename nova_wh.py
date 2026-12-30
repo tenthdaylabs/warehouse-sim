@@ -73,7 +73,7 @@ WH_CANDIDATES = [
 CARTER = "/Isaac/Robots/NVIDIA/NovaCarter/nova_carter.usd"
 LABEL_RULES = [("rack", ("rack", "shelf")), ("box", ("cardbox", "carton", "cardboard")),
                ("pallet", ("palette", "pallet")), ("forklift", ("forklift",))]
-COLORS = {"rack": (255, 165, 0), "box": (255, 210, 60), "pallet": (0, 210, 210), "forklift": (240, 70, 70)}
+COLORS = {"rack": (255, 165, 0), "box": (255, 210, 60), "pallet": (0, 210, 210), "forklift": (200, 90, 235)}
 
 report = {"warehouse": None, "carter_seat": None, "frames": 0, "render": [], "labeled": 0, "errors": []}
 
@@ -148,8 +148,8 @@ def draw_boxes(rgb, bb, avoiding=False):
     if avoiding:
         best = 0
         for idx, (area, x0, y0, x1, y1, cls) in enumerate(shown):
-            cxb = (x0 + x1) / 2; bottom = y1
-            if 0.28 * W < cxb < 0.72 * W and bottom > 0.42 * H and area > best:
+            bottom = y1                                        # nearest = biggest, low in frame
+            if bottom > 0.45 * H and area > best:
                 best = area; threat = idx
     for idx, (area, x0, y0, x1, y1, cls) in enumerate(shown):
         if idx == threat:
