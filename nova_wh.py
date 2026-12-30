@@ -131,16 +131,17 @@ def draw_boxes(rgb, bb):
         if cls not in COLORS: continue
         x0 = max(0, x0); y0 = max(0, y0); x1 = min(W - 1, x1); y1 = min(H - 1, y1)
         w, h = x1 - x0, y1 - y0
-        if w < 46 or h < 46: continue                          # drop tiny clutter
+        if w < 30 or h < 30: continue                          # drop tiny clutter
         if w * h > 0.72 * W * H: continue                      # drop frame-filling boxes
         cand.append((w * h, x0, y0, x1, y1, cls))
     cand.sort(reverse=True)
-    for _, x0, y0, x1, y1, cls in cand[:14]:                   # keep the most prominent detections
+    for area, x0, y0, x1, y1, cls in cand[:22]:                # the prominent detections
         col = COLORS[cls]
         d.rectangle([x0, y0, x1, y1], outline=col, width=3)
-        tw = int(d.textlength(cls, font=font)) if hasattr(d, "textlength") else len(cls) * 8
-        d.rectangle([x0, max(0, y0 - 17), x0 + tw + 8, y0], fill=col)
-        d.text((x0 + 4, max(0, y0 - 17)), cls, fill=(20, 20, 20), font=font)
+        if area >= 2600:                                       # label only the bigger ones (keeps it readable)
+            tw = int(d.textlength(cls, font=font)) if hasattr(d, "textlength") else len(cls) * 8
+            d.rectangle([x0, max(0, y0 - 17), x0 + tw + 8, y0], fill=col)
+            d.text((x0 + 4, max(0, y0 - 17)), cls, fill=(20, 20, 20), font=font)
     return np.asarray(img)
 
 def main():
